@@ -5,7 +5,7 @@ use hr_core::{
     AttendanceChange, AttendanceProvider, FixTarget, PayslipProvider, ProviderError,
     ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider, WriteMode, WritePreview,
 };
-use jiff::{civil::Date, ToSpan, Zoned};
+use jiff::{civil::Date, ToSpan, ZonedDateTime};
 use provider_hilan::{Config, HilanProvider};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -345,14 +345,14 @@ fn parse_month(value: &str) -> Result<Date, ToolError> {
 fn parse_month_or_current(value: Option<&str>) -> Result<Date, ToolError> {
     match value {
         Some(v) => parse_month(v),
-        None => Ok(Zoned::now().date().first_of_month()),
+        None => Ok(ZonedDateTime::now().date().first_of_month()),
     }
 }
 
 fn parse_month_or_previous(value: Option<&str>) -> Result<Date, ToolError> {
     match value {
         Some(v) => parse_month(v),
-        None => provider_hilan::client::previous_month_start(Zoned::now().date())
+        None => provider_hilan::client::previous_month_start(ZonedDateTime::now().date())
             .map_err(|err| ToolError::new("invalid_month", format!("previous month: {err}"))),
     }
 }
@@ -680,9 +680,10 @@ impl ShaonMcpServer {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let month = parse_month(&req.month)?;
-            let overview = use_cases::build_overview(&mut provider, month, Zoned::now().date())
-                .await
-                .map_err(ToolError::from)?;
+            let overview =
+                use_cases::build_overview(&mut provider, month, ZonedDateTime::now().date())
+                    .await
+                    .map_err(ToolError::from)?;
 
             to_json_value(&build_errors_response(&overview))
         })
@@ -722,7 +723,7 @@ impl ShaonMcpServer {
             let preview = provider
                 .submit_day(
                     &AttendanceChange {
-                        date: Zoned::now().date(),
+                        date: ZonedDateTime::now().date(),
                         attendance_type_code: None,
                         use_default_attendance_type: true,
                         entry_time: Some(req.time.clone()),
@@ -750,7 +751,7 @@ impl ShaonMcpServer {
             let preview = provider
                 .submit_day(
                     &AttendanceChange {
-                        date: Zoned::now().date(),
+                        date: ZonedDateTime::now().date(),
                         attendance_type_code: None,
                         use_default_attendance_type: false,
                         entry_time: None,
@@ -866,7 +867,7 @@ impl ShaonMcpServer {
                     include_weekends,
                     mode: write_mode(execute),
                     max_days,
-                    today: Zoned::now().date(),
+                    today: ZonedDateTime::now().date(),
                 },
             )
             .await
@@ -1006,7 +1007,7 @@ impl ShaonMcpServer {
         json_or_error(|| async {
             let year = req
                 .year
-                .unwrap_or_else(|| i32::from(Zoned::now().year()) - 1);
+                .unwrap_or_else(|| i32::from(ZonedDateTime::now().year()) - 1);
             let output_path = req.output_path.as_ref().map(PathBuf::from);
             let include_bytes = req.include_bytes.unwrap_or(false);
 
@@ -1110,9 +1111,10 @@ impl ShaonMcpServer {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let month = parse_month_or_current(req.month.as_deref())?;
-            let overview = use_cases::build_overview(&mut provider, month, Zoned::now().date())
-                .await
-                .map_err(ToolError::from)?;
+            let overview =
+                use_cases::build_overview(&mut provider, month, ZonedDateTime::now().date())
+                    .await
+                    .map_err(ToolError::from)?;
 
             to_json_value(&build_overview_response(&overview))
         })

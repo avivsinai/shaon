@@ -39,7 +39,7 @@ cargo fmt --all -- --check
 scripts/run.sh <subcommand> [args]
 ```
 
-Rust requirement: 1.80+.
+Rust requirement: 1.85+.
 
 ## Release
 
