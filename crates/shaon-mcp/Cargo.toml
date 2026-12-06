@@ -15,7 +15,6 @@ hr-core = { path = "../hr-core" }
 jiff.workspace = true
 provider-hilan = { path = "../provider-hilan" }
 rmcp.workspace = true
-schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
