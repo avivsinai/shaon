@@ -6,7 +6,7 @@ use hr_core::{
     ReportTable, SalaryProvider, TaxFormProvider, WriteMode as CoreWriteMode,
     WritePreview as CoreWritePreview,
 };
-use jiff::{civil::Date, Zoned};
+use jiff::{civil::Date, ZonedDateTime};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -740,9 +740,10 @@ async fn run_attendance_command(
         AttendanceCommand::Errors(args) => {
             let month = parse_month_or_current(args.month.as_deref())?;
             let mut provider = HilanProvider::from_client(client);
-            let overview = use_cases::build_overview(&mut provider, month, Zoned::now().date())
-                .await
-                .map_err(provider_error)?;
+            let overview =
+                use_cases::build_overview(&mut provider, month, ZonedDateTime::now().date())
+                    .await
+                    .map_err(provider_error)?;
             if json {
                 print_json(&build_errors_response(&overview))?;
             } else {
@@ -794,7 +795,7 @@ async fn run_attendance_command(
                     include_weekends: args.include_weekends,
                     mode: args.write_mode.provider_mode(),
                     max_days: args.max_days,
-                    today: Zoned::now().date(),
+                    today: ZonedDateTime::now().date(),
                 },
             )
             .await
@@ -885,7 +886,7 @@ async fn run_attendance_report_command(
                 )
                 .await?;
                 let submit = attendance::AttendanceSubmit {
-                    date: Zoned::now().date(),
+                    date: ZonedDateTime::now().date(),
                     attendance_type_code: type_code,
                     entry_time: Some(current_local_time_hhmm()),
                     exit_time: None,
@@ -903,7 +904,7 @@ async fn run_attendance_report_command(
                 }
             } else {
                 let submit = attendance::AttendanceSubmit {
-                    date: Zoned::now().date(),
+                    date: ZonedDateTime::now().date(),
                     attendance_type_code: None,
                     entry_time: None,
                     exit_time: Some(current_local_time_hhmm()),
@@ -995,7 +996,7 @@ async fn run_payroll_command(
         PayrollCommand::Form106 {
             command: Form106Command::Download { year, output },
         } => {
-            let year = year.unwrap_or_else(|| i32::from(Zoned::now().year()) - 1);
+            let year = year.unwrap_or_else(|| i32::from(ZonedDateTime::now().year()) - 1);
             let mut provider = HilanProvider::from_client(client);
             let download = provider
                 .download_form106(year, output.as_deref())
@@ -1458,7 +1459,7 @@ fn viewer_name() -> &'static str {
 fn parse_month_or_previous(month: Option<&str>) -> Result<Date> {
     match month {
         Some(value) => parse_month(value),
-        None => Ok(client::previous_month_start(Zoned::now().date())?),
+        None => Ok(client::previous_month_start(ZonedDateTime::now().date())?),
     }
 }
 
@@ -1503,7 +1504,7 @@ async fn resolve_attendance_type_code(
 }
 
 fn current_local_time_hhmm() -> String {
-    Zoned::now().strftime("%H:%M").to_string()
+    ZonedDateTime::now().strftime("%H:%M").to_string()
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
@@ -1551,7 +1552,7 @@ fn print_provider_preview(action: &str, preview: &CoreWritePreview) {
 }
 
 fn current_month_start() -> Date {
-    Zoned::now().date().first_of_month()
+    ZonedDateTime::now().date().first_of_month()
 }
 
 fn format_number(value: u64) -> String {
@@ -1580,7 +1581,7 @@ async fn run_overview(
     json: bool,
 ) -> Result<()> {
     let month = parse_month_or_current(month_arg)?;
-    let today = Zoned::now().date();
+    let today = ZonedDateTime::now().date();
     let overview = use_cases::build_overview(provider, month, today)
         .await
         .map_err(provider_error)?;

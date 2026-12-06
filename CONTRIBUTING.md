@@ -2,7 +2,7 @@
 
 ## Development Setup
 
-1. Install [Rust](https://www.rust-lang.org/tools/install) (1.80+).
+1. Install [Rust](https://www.rust-lang.org/tools/install) (1.85+).
 2. Clone the repo:
    ```bash
    git clone https://github.com/avivsinai/shaon.git

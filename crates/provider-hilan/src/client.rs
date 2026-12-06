@@ -5,7 +5,7 @@ use hkdf::Hkdf;
 use jiff::{
     civil::Date,
     fmt::strtime::{BrokenDownTime, Config as StrtimeConfig, PosixCustom},
-    Span, ToSpan, Zoned,
+    Span, ToSpan, ZonedDateTime,
 };
 use regex::Regex;
 use reqwest_cookie_store::CookieStoreMutex;
@@ -561,7 +561,7 @@ impl HilanClient {
     }
 
     async fn salary_from_html(&mut self, months: u32) -> Result<SalarySummary> {
-        let latest_month = previous_month_start(Zoned::now().date())?;
+        let latest_month = previous_month_start(ZonedDateTime::now().date())?;
         let offset = i32::try_from(months - 1).context("salary month range is too large")?;
         let oldest_month = shift_month(latest_month, -offset)?;
         let month_range = oldest_month

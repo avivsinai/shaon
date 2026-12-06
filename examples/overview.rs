@@ -1,12 +1,12 @@
 use anyhow::Result;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use shaon::core::AttendanceProvider;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = shaon::Config::load()?;
     let mut provider = shaon::build_authenticated_provider(config).await?;
-    let today = Zoned::now().date();
+    let today = ZonedDateTime::now().date();
     let month = today.first_of_month();
     let overview = shaon::use_cases::build_overview(&mut provider, month, today).await?;
 
