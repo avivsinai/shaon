@@ -194,6 +194,47 @@ pub async fn build_overview<P: AttendanceProvider>(
     })
 }
 
+/// Preflight every candidate day with `DryRun` and pin one canonical `project_id`
+/// before any `Execute` write. Returns `(effective_project, exact_id_only)`.
+async fn preflight_and_pin_project<P: AttendanceProvider>(
+    provider: &mut P,
+    candidates: &[(Date, AttendanceChange)],
+    requested_project: &str,
+) -> Result<(String, bool), ProviderError> {
+    let mut pinned_id: Option<String> = None;
+    for (date, base_change) in candidates {
+        let mut preflight_change = base_change.clone();
+        if let Some(id) = &pinned_id {
+            preflight_change.project = Some(id.clone());
+            preflight_change.project_exact_id = true;
+        }
+        let preview = provider
+            .submit_day(&preflight_change, WriteMode::DryRun)
+            .await?;
+        if let Some(resolved_id) = preview.debug_field("project_id") {
+            match &pinned_id {
+                None => pinned_id = Some(resolved_id.to_string()),
+                Some(existing) if existing != resolved_id => {
+                    return Err(ProviderError::new(
+                        "ambiguous_range_project",
+                        format!(
+                            "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                            resolved_id,
+                            date.strftime("%Y-%m-%d"),
+                            existing,
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    match pinned_id {
+        Some(id) => Ok((id, true)),
+        None => Ok((requested_project.to_string(), false)),
+    }
+}
+
 pub async fn fill_range<P: AttendanceProvider>(
     provider: &mut P,
     from: Date,
@@ -220,44 +261,66 @@ pub async fn fill_range<P: AttendanceProvider>(
         .filter(|current| options.include_weekends || !crate::is_weekend(*current))
         .collect();
 
-    // When executing a range with `--project`, preflight every candidate day
-    // with DryRun and pin a single canonical project ID before writing any day.
-    let effective_project = if matches!(options.mode, WriteMode::Execute)
-        && options.project.is_some()
-    {
+    if matches!(options.mode, WriteMode::DryRun) && options.project.is_some() {
+        let mut previews = Vec::new();
         let mut pinned_id: Option<String> = None;
-        for current in &dates {
-            let query = pinned_id.clone().or_else(|| options.project.clone());
-            let preflight_change = fill_change(
-                *current,
+        for current in dates {
+            let (project, exact) = match &pinned_id {
+                Some(id) => (Some(id.clone()), true),
+                None => (options.project.clone(), false),
+            };
+            let change = fill_change(
+                current,
                 options.attendance_type_code.clone(),
                 options.hours.clone(),
-                query,
+                project,
+                exact,
             );
-            let preview = provider
-                .submit_day(&preflight_change, WriteMode::DryRun)
-                .await?;
+            let preview = provider.submit_day(&change, WriteMode::DryRun).await?;
             if let Some(resolved_id) = preview.debug_field("project_id") {
                 match &pinned_id {
                     None => pinned_id = Some(resolved_id.to_string()),
                     Some(existing) if existing != resolved_id => {
                         return Err(ProviderError::new(
-                                "ambiguous_range_project",
-                                format!(
-                                    "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
-                                    resolved_id,
-                                    current.strftime("%Y-%m-%d"),
-                                    existing,
-                                ),
-                            ));
+                            "ambiguous_range_project",
+                            format!(
+                                "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                                resolved_id,
+                                current.strftime("%Y-%m-%d"),
+                                existing,
+                            ),
+                        ));
                     }
                     Some(_) => {}
                 }
             }
+            previews.push(preview);
         }
-        pinned_id.or_else(|| options.project.clone())
-    } else {
-        options.project.clone()
+        return Ok(previews);
+    }
+
+    let (effective_project, exact_id_only) = match (options.mode, options.project.as_deref()) {
+        (WriteMode::Execute, Some(requested)) => {
+            let candidates: Vec<(Date, AttendanceChange)> = dates
+                .iter()
+                .map(|date| {
+                    (
+                        *date,
+                        fill_change(
+                            *date,
+                            options.attendance_type_code.clone(),
+                            options.hours.clone(),
+                            Some(requested.to_string()),
+                            false,
+                        ),
+                    )
+                })
+                .collect();
+            let (pinned, exact) =
+                preflight_and_pin_project(provider, &candidates, requested).await?;
+            (Some(pinned), exact)
+        }
+        _ => (options.project.clone(), false),
     };
 
     let mut previews = Vec::new();
@@ -268,6 +331,7 @@ pub async fn fill_range<P: AttendanceProvider>(
             options.attendance_type_code.clone(),
             options.hours.clone(),
             effective_project.clone(),
+            exact_id_only,
         );
         match provider.submit_day(&change, options.mode).await {
             Ok(preview) => {
@@ -290,11 +354,13 @@ pub async fn fill_range<P: AttendanceProvider>(
                         failed_date
                     ),
                 )
+                .retryable(err.retryable)
                 .with_details(serde_json::json!({
                     "completed_days": committed_days,
                     "failed_date": failed_date,
                     "source_code": err.code,
                     "source_message": err.message,
+                    "source_details": err.details,
                 })));
             }
             Err(err) => return Err(err),
@@ -332,6 +398,7 @@ pub async fn fix_day<P: AttendanceProvider>(
         exit_time,
         comment: None,
         project,
+        project_exact_id: false,
         clear_entry,
         clear_exit,
         clear_comment: false,
@@ -407,10 +474,34 @@ pub async fn auto_fill<P: AttendanceProvider>(
         ));
     }
 
+    let (pinned_project, exact_id_only) = match (options.mode, options.project.as_deref()) {
+        (WriteMode::Execute, Some(requested)) => {
+            let preflight_candidates: Vec<(Date, AttendanceChange)> = candidates
+                .iter()
+                .map(|(_, change)| (change.date, change.clone()))
+                .collect();
+            let (pinned, exact) =
+                preflight_and_pin_project(provider, &preflight_candidates, requested).await?;
+            (Some(pinned), exact)
+        }
+        _ => (options.project.clone(), false),
+    };
+
     let mut filled = Vec::new();
-    for (date, change) in &candidates {
+    let mut dry_run_pinned_id: Option<String> = None;
+    for (date, base_change) in &candidates {
+        let mut change = base_change.clone();
+        if exact_id_only {
+            change.project = pinned_project.clone();
+            change.project_exact_id = true;
+        } else if matches!(options.mode, WriteMode::DryRun) {
+            if let Some(id) = &dry_run_pinned_id {
+                change.project = Some(id.clone());
+                change.project_exact_id = true;
+            }
+        }
         let (status, error, resolved_project) = if matches!(options.mode, WriteMode::Execute) {
-            match provider.submit_day(change, WriteMode::Execute).await {
+            match provider.submit_day(&change, WriteMode::Execute).await {
                 Ok(preview) => (
                     "success".to_string(),
                     None,
@@ -426,9 +517,14 @@ pub async fn auto_fill<P: AttendanceProvider>(
                 ),
             }
         } else if options.project.is_some() {
-            // Validate project resolution during dry-run preview and fail fast
-            // so bad or ambiguous project codes abort before `--execute`.
-            let preview = provider.submit_day(change, WriteMode::DryRun).await?;
+            // Validate project resolution during dry-run preview, pinning the
+            // first day's project ID so preview matches `--execute` behavior.
+            let preview = provider.submit_day(&change, WriteMode::DryRun).await?;
+            if let Some(resolved_id) = preview.debug_field("project_id") {
+                if dry_run_pinned_id.is_none() {
+                    dry_run_pinned_id = Some(resolved_id.to_string());
+                }
+            }
             let resolved = preview
                 .debug_field("project")
                 .map(str::to_string)
@@ -902,6 +998,7 @@ fn fill_change(
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
     project: Option<String>,
+    project_exact_id: bool,
 ) -> AttendanceChange {
     let (entry_time, exit_time, clear_entry, clear_exit) = match hours {
         Some((entry, exit)) => (Some(entry), Some(exit), false, false),
@@ -916,6 +1013,7 @@ fn fill_change(
         exit_time,
         comment: None,
         project,
+        project_exact_id,
         clear_entry,
         clear_exit,
         clear_comment: true,
@@ -936,6 +1034,7 @@ fn auto_fill_change(date: Date, options: &AutoFillOptions) -> AttendanceChange {
         exit_time,
         comment: None,
         project: options.project.clone(),
+        project_exact_id: false,
         clear_entry,
         clear_exit,
         clear_comment: true,

@@ -172,6 +172,7 @@ impl HilanProvider {
             exit_time: change.exit_time.clone(),
             comment: change.comment.clone(),
             project: change.project.clone(),
+            project_exact_id: change.project_exact_id,
             clear_entry: change.clear_entry,
             clear_exit: change.clear_exit,
             clear_comment: change.clear_comment,
@@ -388,6 +389,7 @@ impl AttendanceProvider for HilanProvider {
                             change.date,
                             &bootstrap.user_id,
                             query,
+                            submit.project_exact_id,
                         )
                         .await
                         .map_err(|err| {
@@ -474,6 +476,32 @@ impl AttendanceProvider for HilanProvider {
                         ));
                     }
                 };
+
+                if let Err(err) =
+                    attendance::validate_calendar_project_target(&calendar_context, &submit)
+                {
+                    return Err(partial_commit_error(
+                        change.date,
+                        Some(desired_type_code),
+                        &completed,
+                        PartialCommitStep::failed(
+                            "validate_project_target",
+                            "validate the calendar target row and Project picker before deleting conflicts",
+                            PartialCommitOutcome::FailedRejected,
+                        ),
+                        &[
+                            PartialCommitStep::not_attempted(
+                                "delete_conflict",
+                                "delete the conflicting calendar row before applying the requested attendance",
+                            ),
+                            PartialCommitStep::not_attempted(
+                                "submit_attendance",
+                                "apply the requested attendance via the calendar page",
+                            ),
+                        ],
+                        err,
+                    ));
+                }
 
                 let (delete_previews, refreshed_context) =
                     match attendance::delete_conflicting_absence_reports(
@@ -673,6 +701,7 @@ mod tests {
             exit_time: Some("18:00".to_string()),
             comment: Some("office".to_string()),
             project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -744,6 +773,7 @@ mod tests {
             exit_time: Some("18:00".to_string()),
             comment: None,
             project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -765,6 +795,7 @@ mod tests {
             exit_time: None,
             comment: None,
             project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -931,6 +962,7 @@ mod tests {
             exit_time: Some("18:00".to_string()),
             comment: Some("home".to_string()),
             project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,

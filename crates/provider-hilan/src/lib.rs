@@ -94,6 +94,7 @@ impl From<attendance::AttendanceSubmit> for AttendanceChange {
             exit_time: value.exit_time,
             comment: value.comment,
             project: value.project,
+            project_exact_id: value.project_exact_id,
             clear_entry: value.clear_entry,
             clear_exit: value.clear_exit,
             clear_comment: value.clear_comment,

@@ -314,18 +314,20 @@ pub async fn search_projects(
 const PROJECT_SEARCH_LIMIT: usize = 20;
 
 /// Resolve a user-provided project code or name to a single [`ProjectItem`].
+/// When `exact_id_only` is true, only an exact project ID match is accepted.
 pub async fn resolve_project(
     client: &mut HilanClient,
     date: Date,
     user_id: &str,
     requested: &str,
+    exact_id_only: bool,
 ) -> Result<ProjectItem> {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
         anyhow::bail!("project cannot be empty");
     }
     let items = search_projects(client, date, user_id, trimmed, PROJECT_SEARCH_LIMIT).await?;
-    select_project(trimmed, &items, PROJECT_SEARCH_LIMIT)
+    select_project(trimmed, &items, PROJECT_SEARCH_LIMIT, exact_id_only)
 }
 
 fn parse_projects(text: &str) -> Result<Vec<ProjectItem>> {
@@ -359,6 +361,7 @@ fn select_project(
     requested: &str,
     items: &[ProjectItem],
     page_limit: usize,
+    exact_id_only: bool,
 ) -> Result<ProjectItem> {
     let needle = requested.trim();
     let may_be_truncated = items.len() >= page_limit;
@@ -371,6 +374,10 @@ fn select_project(
     let exact_id_distinct = distinct_project_ids(&exact_id_matches);
     if exact_id_distinct.len() == 1 {
         return Ok(exact_id_matches[0].clone());
+    }
+
+    if exact_id_only {
+        anyhow::bail!("Pinned project ID '{needle}' was not returned by Hilanet.");
     }
 
     // 2. Exact full display name match: reject multiple distinct IDs, and reject
@@ -537,15 +544,30 @@ mod tests {
         let items = parse_projects(raw).expect("parse wrapped GetProjects response");
         assert_eq!(items.len(), 2);
 
-        assert_eq!(select_project("1001", &items, 20).unwrap().id, "1001");
         assert_eq!(
-            select_project("1002 - ALPHA OPS", &items, 20).unwrap().id,
+            select_project("1001", &items, 20, false).unwrap().id,
+            "1001"
+        );
+        assert_eq!(
+            select_project("1002 - ALPHA OPS", &items, 20, false)
+                .unwrap()
+                .id,
             "1002"
         );
-        assert_eq!(select_project("alpha", &items, 20).unwrap().id, "1001");
+        assert_eq!(
+            select_project("alpha", &items, 20, false).unwrap().id,
+            "1001"
+        );
 
-        let ambig = select_project("alp", &items, 20).expect_err("ambiguous prefix must fail");
+        let ambig =
+            select_project("alp", &items, 20, false).expect_err("ambiguous prefix must fail");
         assert!(ambig.to_string().contains("No exact project match"));
+
+        // exact_id_only rejects name/suffix matches even when unique
+        let exact_only_err = select_project("alpha", &items, 20, true)
+            .expect_err("exact_id_only must reject name match");
+        assert!(exact_only_err.to_string().contains("Pinned project ID"));
+        assert_eq!(select_project("1001", &items, 20, true).unwrap().id, "1001");
 
         // Multiple distinct IDs sharing the exact same display name must fail
         let dup_name = vec![
@@ -558,31 +580,34 @@ mod tests {
                 name: "shared".to_string(),
             },
         ];
-        let dup_err = select_project("shared", &dup_name, 20)
+        let dup_err = select_project("shared", &dup_name, 20, false)
             .expect_err("multiple distinct IDs for exact name must fail");
         assert!(dup_err.to_string().contains("2001"));
         assert!(dup_err.to_string().contains("2002"));
 
-        // Capped autocomplete response cannot establish suffix or name uniqueness;
+        // Capped autocomplete response cannot establish suffix or exact-name uniqueness;
         // exact ID still succeeds.
-        let capped_suffix_err = select_project("alpha", &items, 2)
+        let capped_suffix_err = select_project("alpha", &items, 2, false)
             .expect_err("capped response must reject suffix match");
         assert!(capped_suffix_err.to_string().contains("reached the limit"));
-        assert_eq!(select_project("1001", &items, 2).unwrap().id, "1001");
+        let capped_name_err = select_project("1002 - ALPHA OPS", &items, 2, false)
+            .expect_err("capped response must reject exact-name match");
+        assert!(capped_name_err.to_string().contains("reached the limit"));
+        assert_eq!(select_project("1001", &items, 2, false).unwrap().id, "1001");
 
         // A lone autocomplete result whose ID/name does not exactly match must fail
         let lone_prefix = vec![ProjectItem {
             id: "10010".to_string(),
             name: "10010 - alpha".to_string(),
         }];
-        let err = select_project("1001", &lone_prefix, 20)
+        let err = select_project("1001", &lone_prefix, 20, false)
             .expect_err("mistyped code must not silently match lone prefix");
         assert!(err.to_string().contains("10010 - alpha"));
 
         assert!(parse_projects(r#"{"d":null}"#).unwrap().is_empty());
         assert!(parse_projects(r#"{"Message":"error"}"#).is_err());
 
-        let missing = select_project("zzz", &[], 20).expect_err("empty list must fail");
+        let missing = select_project("zzz", &[], 20, false).expect_err("empty list must fail");
         assert!(missing.to_string().contains("No project found"));
     }
 }

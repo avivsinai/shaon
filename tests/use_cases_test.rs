@@ -644,6 +644,13 @@ async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_o
     .expect_err("mid-range execute failure must report committed days");
     assert!(err.message.contains("2026-04-05"));
     assert!(err.message.contains("2026-04-06"));
+    let details = err
+        .details
+        .as_ref()
+        .expect("structured details on mid-range error");
+    assert_eq!(details["completed_days"].as_array().unwrap().len(), 1);
+    assert_eq!(details["completed_days"][0], "2026-04-05");
+    assert_eq!(details["failed_date"], "2026-04-06");
     // Both execute calls used the pinned canonical ID "1001"
     let exec_projects: Vec<Option<&str>> = exec_fail
         .seen
