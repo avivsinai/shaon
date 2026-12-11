@@ -159,6 +159,8 @@ If stored credentials are stale and you want a deterministic refresh prompt:
 shaon auth --force-prompt
 ```
 
+If your organization requires 2-step verification (SMS or Authenticator), `shaon auth` prompts interactively for the one-time code (with hidden input). When Hilan offers to remember the browser, `shaon auth` asks for explicit opt-in (`Remember this browser for future logins? [y/N]`, defaulting to No) — or pass `--save-browser` to opt in without prompting — before saving Hilan's trusted-browser cookie in the encrypted cookie store. Non-interactive commands and MCP tools return a `two_factor_required` error directing you to run `shaon auth` interactively.
+
 If Hilan presents a CAPTCHA, solve it in the browser and rerun the command.
 
 ## Common Commands

@@ -14,17 +14,20 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 static ORG_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     // Match OrgId in both plain JSON ("OrgId":"1234") and escaped JSON (\"OrgId\":\"1234\")
     Regex::new(r#"\\?"OrgId\\?"[:\s]*\\?"(\d+)\\?""#).expect("invalid OrgId regex")
 });
+
+const MAX_PROVIDER_TEXT_CHARS: usize = 200;
 
 // Static scraper selectors used in form + table parsing. Building a Selector
 // allocates; pre-compile once so hot paths don't pay the cost per call.
@@ -97,6 +100,112 @@ struct TextResponse {
     body: String,
 }
 
+const LOGIN_CODE_PASSWORD_CHANGE: i32 = 6;
+const LOGIN_CODE_TEMP_LOCKOUT: i32 = 18;
+const LOGIN_CODE_SMS_NOT_PROVIDED: i32 = 20;
+const LOGIN_CODE_VERIFICATION_SENT: i32 = 21;
+const LOGIN_CODE_VERIFICATION_INVALID: i32 = 22;
+const LOGIN_CODE_VERIFICATION_EXPIRED: i32 = 23;
+const LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS: i32 = 24;
+const LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS_EXCEEDED: i32 = 25;
+const LOGIN_CODE_VERIFICATION_SEND_ERROR: i32 = 26;
+
+/// 2-step verification delivery method reported by Hilanet (`HLoginVerificationMethod`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationMethod {
+    /// No specific method reported.
+    None,
+    /// One-time code sent via SMS.
+    Sms,
+    /// One-time code from an authenticator app (TOTP).
+    Authenticator,
+    /// Unrecognized numeric method code from Hilanet.
+    Unknown(i32),
+}
+
+impl VerificationMethod {
+    /// Parse Hilanet's `VerificationMethod` integer (`0 = None`, `1 = Sms`, `2 = Authenticator`).
+    pub fn from_code(code: Option<i32>) -> Self {
+        match code {
+            None | Some(0) => Self::None,
+            Some(1) => Self::Sms,
+            Some(2) => Self::Authenticator,
+            Some(other) => Self::Unknown(other),
+        }
+    }
+
+    /// Convert back to the numeric code expected by `LoginRequest`'s `verificationMethod` field.
+    pub fn as_code(self) -> Option<i32> {
+        match self {
+            Self::None => None,
+            Self::Sms => Some(1),
+            Self::Authenticator => Some(2),
+            Self::Unknown(code) => Some(code),
+        }
+    }
+}
+
+impl fmt::Display for VerificationMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "verification"),
+            Self::Sms => write!(f, "SMS"),
+            Self::Authenticator => write!(f, "Authenticator"),
+            Self::Unknown(code) => write!(f, "method {code}"),
+        }
+    }
+}
+
+/// Details of a 2-step verification challenge returned by Hilanet's login endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerificationChallenge {
+    /// Delivery method for the one-time code.
+    pub method: VerificationMethod,
+    /// Numeric `HLoginResultCodes` status from Hilanet (e.g. `21` sent, `22` invalid, `23` expired).
+    pub code: Option<i32>,
+    /// Independently masked phone number hint (`***NNNN`) for SMS verification.
+    pub cell_phone: Option<String>,
+    /// Whether Hilanet offered (`Some(true)`), explicitly withdrew (`Some(false)`),
+    /// or omitted (`None`) the "remember this browser" option in this response.
+    pub save_browser_offered: Option<bool>,
+}
+
+impl VerificationChallenge {
+    /// Returns `true` only when Hilanet explicitly offered to remember this browser.
+    pub fn is_save_browser_offered(&self) -> bool {
+        self.save_browser_offered == Some(true)
+    }
+}
+
+/// Outcome of a Hilanet login or 2-step verification request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginOutcome {
+    /// Authentication succeeded; post-login session hydration and cookie persistence completed.
+    Authenticated,
+    /// Hilanet requires an interactive 2-step verification code to complete login.
+    VerificationRequired(VerificationChallenge),
+}
+
+/// Returned when a non-interactive login path encounters a Hilanet 2-step verification challenge.
+#[derive(Debug, Clone)]
+pub struct TwoFactorRequiredError {
+    /// Challenge metadata returned by Hilanet.
+    pub challenge: VerificationChallenge,
+}
+
+impl fmt::Display for TwoFactorRequiredError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Two-factor verification ({}) required. Run `shaon auth` in an interactive terminal to enter the verification code.",
+            self.challenge.method
+        )
+    }
+}
+
+impl std::error::Error for TwoFactorRequiredError {}
+
 #[derive(Deserialize)]
 struct LoginResponse {
     #[serde(rename = "IsFail")]
@@ -105,8 +214,192 @@ struct LoginResponse {
     is_show_captcha: Option<bool>,
     #[serde(rename = "Code")]
     code: Option<i32>,
-    #[serde(rename = "ErrorMessage")]
-    error_message: Option<String>,
+    #[serde(rename = "IsShowVerification")]
+    is_show_verification: Option<bool>,
+    #[serde(rename = "IsShowSmsLogin")]
+    is_show_sms_login: Option<bool>,
+    #[serde(rename = "VerificationMethod")]
+    verification_method: Option<i32>,
+    #[serde(rename = "CellPhone")]
+    cell_phone: Option<String>,
+    #[serde(rename = "IsShowVerificationCode")]
+    is_show_verification_code: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ResendSmsResponse {
+    #[serde(rename = "IsFail")]
+    is_fail: Option<bool>,
+    #[serde(rename = "Code")]
+    code: Option<i32>,
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Two-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Sanitize server-supplied text before displaying it in errors or terminal prompts:
+/// strips ANSI escape sequences and control characters, collapses whitespace, and
+/// bounds the output length.
+pub fn sanitize_provider_text(input: &str, max_chars: usize) -> Option<String> {
+    let stripped = strip_ansi_sequences(input);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            cleaned.push(' ');
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || max_chars == 0 {
+        return None;
+    }
+
+    if collapsed.chars().count() <= max_chars {
+        Some(collapsed)
+    } else if max_chars <= 3 {
+        Some(collapsed.chars().take(max_chars).collect())
+    } else {
+        let mut truncated: String = collapsed.chars().take(max_chars - 3).collect();
+        truncated.push_str("...");
+        Some(truncated)
+    }
+}
+
+/// Mask a phone number hint so at most the last 4 digits are displayed.
+pub fn mask_phone_hint(input: &str) -> Option<String> {
+    let stripped = strip_ansi_sequences(input);
+    let digits: String = stripped.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    Some(format!("***{}", &digits[digits.len() - 4..]))
+}
+
+fn sanitize_error_body(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(msg) = json.get("Message").and_then(|v| v.as_str()) {
+            return sanitize_provider_text(msg, MAX_PROVIDER_TEXT_CHARS);
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype") {
+        return None;
+    }
+    sanitize_provider_text(trimmed, MAX_PROVIDER_TEXT_CHARS)
+}
+
+fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<LoginOutcome> {
+    if login.is_show_captcha == Some(true) {
+        bail!(
+            "CAPTCHA required. Please log in via browser at {} and solve the captcha, then try again.",
+            base_url
+        );
+    }
+
+    match login.code {
+        Some(
+            LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS | LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS_EXCEEDED,
+        ) => {
+            bail!("Verification failed: maximum verification attempts exceeded.");
+        }
+        Some(LOGIN_CODE_VERIFICATION_SEND_ERROR) => {
+            bail!("Verification code send error: Hilan could not send the verification code.");
+        }
+        _ => {}
+    }
+
+    let is_verification = matches!(
+        login.code,
+        Some(
+            LOGIN_CODE_SMS_NOT_PROVIDED
+                | LOGIN_CODE_VERIFICATION_SENT
+                | LOGIN_CODE_VERIFICATION_INVALID
+                | LOGIN_CODE_VERIFICATION_EXPIRED
+        )
+    ) || login.is_show_verification == Some(true);
+
+    if is_verification {
+        let mut method = VerificationMethod::from_code(login.verification_method);
+        if method == VerificationMethod::None && login.is_show_sms_login == Some(true) {
+            method = VerificationMethod::Sms;
+        }
+        let save_browser_offered = login.is_show_verification_code;
+        let masked_phone = login.cell_phone.as_deref().and_then(mask_phone_hint);
+
+        return Ok(LoginOutcome::VerificationRequired(VerificationChallenge {
+            method,
+            code: login.code,
+            cell_phone: masked_phone,
+            save_browser_offered,
+        }));
+    }
+
+    if login.is_fail {
+        match login.code {
+            Some(LOGIN_CODE_TEMP_LOCKOUT) => {
+                bail!("Temporary login error. Please try again in a few minutes.");
+            }
+            Some(LOGIN_CODE_PASSWORD_CHANGE) => {
+                bail!(
+                    "Password change required. Please update your password at {}.",
+                    base_url
+                );
+            }
+            Some(code) => {
+                bail!("Login failed (code {code}). Check your credentials and try again.");
+            }
+            None => {
+                bail!("Login failed. Check your credentials and try again.");
+            }
+        }
+    }
+
+    Ok(LoginOutcome::Authenticated)
 }
 
 impl HilanClient {
@@ -215,6 +508,10 @@ impl HilanClient {
     }
 
     /// Fetch the OrgId from the Hilanet homepage.
+    ///
+    /// When an active session cookie causes `GET /` to redirect directly into
+    /// `/Hilannetv2/` (bypassing the login page that embeds `OrgId`), falls
+    /// back to `HEmployeeStripApiapi.asmx/GetData` to read `OrganizationId`.
     pub async fn fetch_org_id(&mut self) -> Result<String> {
         tracing::debug!("GET {}", self.base_url);
         let resp = self
@@ -224,31 +521,185 @@ impl HilanClient {
             .await
             .context("GET Hilanet homepage")?;
 
+        let final_path = resp.url().path().to_lowercase();
         let text = resp.text().await.context("read homepage body")?;
 
-        let org_id = ORG_ID_RE
+        if let Some(org_id) = ORG_ID_RE
             .captures(&text)
             .and_then(|cap| cap.get(1))
             .map(|m| m.as_str().to_string())
-            .ok_or_else(|| {
-                anyhow!("Could not find OrgId in Hilanet homepage. Is the subdomain correct?")
-            })?;
+        {
+            self.org_id = Some(org_id.clone());
+            return Ok(org_id);
+        }
 
-        self.org_id = Some(org_id.clone());
-        Ok(org_id)
+        if final_path.contains("/hilannetv2") {
+            let url = format!(
+                "{}/Hilannetv2/Services/Public/WS/HEmployeeStripApiapi.asmx/GetData",
+                self.base_url
+            );
+            tracing::debug!("POST {} (orgId fallback on active session)", url);
+            let resp = self
+                .client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .context("POST employee strip GetData for OrgId")?;
+            if resp.status().is_success() {
+                let value: serde_json::Value = resp
+                    .json()
+                    .await
+                    .context("parse employee strip GetData JSON for OrgId")?;
+                let extract_org_id = |v: &serde_json::Value| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                };
+                let org_id = value
+                    .get("OrganizationId")
+                    .and_then(extract_org_id)
+                    .or_else(|| {
+                        value
+                            .pointer("/PrincipalUser/OrganizationId")
+                            .and_then(extract_org_id)
+                    });
+                if let Some(org_id) = org_id {
+                    self.org_id = Some(org_id.clone());
+                    return Ok(org_id);
+                }
+            }
+            bail!(
+                "Could not determine OrgId from active Hilanet session via employee strip GetData."
+            );
+        }
+
+        bail!("Could not find OrgId in Hilanet homepage. Is the subdomain correct?")
     }
 
     /// Log in to Hilan with credentials, even if cached cookies exist.
+    ///
+    /// Returns [`TwoFactorRequiredError`] if Hilanet requests an interactive
+    /// 2-step verification code (SMS or Authenticator).
     pub async fn login(&mut self) -> Result<()> {
         let secret = self.config.get_password()?;
         self.login_with_password(secret.expose_secret()).await
     }
 
+    /// Log in with an explicit password, failing with [`TwoFactorRequiredError`]
+    /// if Hilanet requests 2-step verification.
     pub async fn login_with_password(&mut self, password: &str) -> Result<()> {
-        if self.org_id.is_none() {
-            self.fetch_org_id().await?;
+        match self.begin_login_with_password(password).await? {
+            LoginOutcome::Authenticated => Ok(()),
+            LoginOutcome::VerificationRequired(challenge) => {
+                Err(TwoFactorRequiredError { challenge }.into())
+            }
         }
-        let org_id = self.org_id.as_ref().unwrap().clone();
+    }
+
+    /// Begin login with stored credentials, returning [`LoginOutcome::VerificationRequired`]
+    /// when Hilanet requires a 2-step verification code.
+    pub async fn begin_login(&mut self) -> Result<LoginOutcome> {
+        let secret = self.config.get_password()?;
+        self.begin_login_with_password(secret.expose_secret()).await
+    }
+
+    /// Begin login with an explicit password, returning [`LoginOutcome::VerificationRequired`]
+    /// when Hilanet requires a 2-step verification code.
+    pub async fn begin_login_with_password(&mut self, password: &str) -> Result<LoginOutcome> {
+        self.submit_login_request(password, None).await
+    }
+
+    /// Submit a 2-step verification code using stored credentials on the same cookie jar.
+    pub async fn complete_verification(
+        &mut self,
+        verification_code: &str,
+        method: VerificationMethod,
+        save_browser: bool,
+    ) -> Result<LoginOutcome> {
+        let secret = self.config.get_password()?;
+        self.complete_verification_with_password(
+            secret.expose_secret(),
+            verification_code,
+            method,
+            save_browser,
+        )
+        .await
+    }
+
+    /// Submit a 2-step verification code with an explicit password on the same cookie jar.
+    pub async fn complete_verification_with_password(
+        &mut self,
+        password: &str,
+        verification_code: &str,
+        method: VerificationMethod,
+        save_browser: bool,
+    ) -> Result<LoginOutcome> {
+        let code = verification_code.trim();
+        if code.is_empty() {
+            bail!("Verification code cannot be empty.");
+        }
+        self.submit_login_request(password, Some((code, method, save_browser)))
+            .await
+    }
+
+    /// Request Hilanet to resend the SMS verification code on the current login session.
+    pub async fn resend_verification_sms(&mut self) -> Result<()> {
+        let url = format!(
+            "{}/HilanCenter/Public/api/LoginApi/ResendSms",
+            self.base_url
+        );
+        tracing::debug!("POST {}", url);
+        let resp = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .context("POST resend verification SMS")?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("read resend verification SMS response")?;
+        if !status.is_success() {
+            bail!("Resend verification SMS failed with HTTP {status}");
+        }
+        if body.trim().is_empty() {
+            return Ok(());
+        }
+        let parsed: ResendSmsResponse = serde_json::from_str(&body).map_err(|_| {
+            anyhow!("Resend verification SMS failed: unexpected response from provider.")
+        })?;
+        if parsed.is_fail == Some(true) {
+            let reason = match parsed.code {
+                Some(
+                    LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS
+                    | LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS_EXCEEDED,
+                ) => "maximum verification attempts exceeded",
+                Some(LOGIN_CODE_VERIFICATION_SEND_ERROR) => "provider could not send the SMS",
+                Some(LOGIN_CODE_TEMP_LOCKOUT) => "temporarily locked out; try again later",
+                _ => "unable to resend verification SMS",
+            };
+            bail!("Resend verification SMS failed: {reason}.");
+        }
+        Ok(())
+    }
+
+    async fn submit_login_request(
+        &mut self,
+        password: &str,
+        verification: Option<(&str, VerificationMethod, bool)>,
+    ) -> Result<LoginOutcome> {
+        let org_id = match &self.org_id {
+            Some(existing) => existing.clone(),
+            None => self.fetch_org_id().await?,
+        };
 
         let url = format!(
             "{}/HilanCenter/Public/api/LoginApi/LoginRequest",
@@ -256,13 +707,22 @@ impl HilanClient {
         );
 
         tracing::debug!("POST {}", url);
-        let mut pw = password.to_string();
+        let pw = Zeroizing::new(password.to_string());
 
-        let form = [
+        let method_code =
+            verification.and_then(|(_, method, _)| method.as_code().map(|c| c.to_string()));
+        let mut form: Vec<(&str, &str)> = vec![
             ("username", self.config.username.as_str()),
             ("password", pw.as_str()),
             ("orgId", org_id.as_str()),
         ];
+        if let Some((code, _, save_browser)) = verification {
+            form.push(("verificationCode", code));
+            form.push(("saveBrowser", if save_browser { "true" } else { "false" }));
+            if let Some(ref method_str) = method_code {
+                form.push(("verificationMethod", method_str.as_str()));
+            }
+        }
 
         let resp = self
             .client
@@ -271,37 +731,22 @@ impl HilanClient {
             .send()
             .await
             .context("POST login request")?;
-        pw.zeroize();
+        drop(pw);
 
-        let login: LoginResponse = resp.json().await.context("parse login response")?;
+        let login: LoginResponse = resp
+            .json()
+            .await
+            .map_err(|_| anyhow!("Unexpected login response from provider."))?;
+        let outcome = classify_login_response(&self.base_url, login)?;
 
-        if login.is_show_captcha == Some(true) {
-            bail!(
-                "CAPTCHA required. Please log in via browser at {} and solve the captcha, then try again.",
-                self.base_url
-            );
+        if matches!(outcome, LoginOutcome::Authenticated) {
+            self.finish_login(&org_id).await;
         }
 
-        if login.is_fail {
-            match login.code {
-                Some(18) => {
-                    bail!("Temporary login error. Please try again in a few minutes.");
-                }
-                Some(6) => {
-                    bail!(
-                        "Password change required. Please update your password at {}.",
-                        self.base_url
-                    );
-                }
-                _ => {
-                    let msg = login
-                        .error_message
-                        .unwrap_or_else(|| "Unknown login error".to_string());
-                    bail!("Login failed: {}", msg);
-                }
-            }
-        }
+        Ok(outcome)
+    }
 
+    async fn finish_login(&mut self, org_id: &str) {
         self.session_candidate = true;
         self.hydrate_post_login_session().await;
         self.save_cookies();
@@ -314,7 +759,6 @@ impl HilanClient {
             "***".to_string()
         };
         tracing::info!("Logged in as {} (org: {})", masked_user, org_id);
-        Ok(())
     }
 
     async fn hydrate_post_login_session(&mut self) {
@@ -377,9 +821,10 @@ impl HilanClient {
         Ok(())
     }
 
-    /// Persist session cookies to disk for reuse across CLI invocations.
+    /// Persist session cookies (including any trusted-browser cookie) to disk
+    /// for reuse across CLI invocations.
     /// Skips persistence when SHAON_PASSWORD is set without SHAON_MASTER_KEY.
-    fn save_cookies(&self) {
+    pub fn save_cookies(&self) {
         if self.config.should_skip_local_cache() {
             return;
         }
@@ -553,6 +998,12 @@ impl HilanClient {
                 }
             },
             Err(err) => {
+                if err
+                    .chain()
+                    .any(|cause| cause.is::<TwoFactorRequiredError>())
+                {
+                    return Err(err);
+                }
                 tracing::debug!("salary ASMX request failed, falling back to HTML: {err}");
             }
         }
@@ -1133,11 +1584,14 @@ impl HilanClient {
             })
             .await?;
         if !response.status.is_success() {
-            bail!(
-                "{service}/{method} returned HTTP {}: {}",
-                response.status,
-                response.body
-            );
+            match sanitize_error_body(&response.body) {
+                Some(msg) => bail!(
+                    "{service}/{method} returned HTTP {}: {}",
+                    response.status,
+                    msg
+                ),
+                None => bail!("{service}/{method} returned HTTP {}", response.status),
+            }
         }
         Ok(response.body)
     }
@@ -3252,6 +3706,570 @@ mod tests {
         }
 
         drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn http_response_with_cookies(body: &str, content_type: &str, cookies: &[&str]) -> Vec<u8> {
+        let mut headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for cookie in cookies {
+            headers.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+        }
+        headers.push_str("Connection: close\r\n\r\n");
+        let mut response = headers.into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        response
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn two_factor_sms_flow_sends_verification_and_saves_trusted_browser_cookie() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("2fa-sms-flow");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(
+                r#"<script>window.bootstrap={"OrgId":"4321"}</script>"#,
+                "text/html; charset=utf-8",
+            ),
+            http_response_with_cookies(
+                r#"{"IsFail":true,"Code":21,"IsShowVerification":true,"IsShowSmsLogin":true,"VerificationMethod":1,"VerificationCodeSentText":"Code sent to ***1234","CellPhone":"***1234","SaveBrowserText":"Remember this browser","IsShowVerificationCode":true}"#,
+                "application/json",
+                &["HilanLoginState=step1-token; Path=/; HttpOnly"],
+            ),
+            http_response_with_cookies(
+                r#"{"IsFail":false,"IsShowCaptcha":false}"#,
+                "application/json",
+                &[
+                    "HilanAuth=session-token; Path=/; HttpOnly",
+                    "HilanTrustedBrowser=trusted-xyz; Path=/; Max-Age=2592000; HttpOnly",
+                ],
+            ),
+            http_response("<html>route</html>", "text/html; charset=utf-8"),
+            http_response(r#"{"d":{}}"#, "application/json"),
+        ]);
+
+        let mut client = build_test_client(base_url.clone(), false);
+        let outcome = client.begin_login().await.unwrap();
+        let challenge = match outcome {
+            LoginOutcome::VerificationRequired(challenge) => challenge,
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        };
+
+        assert_eq!(challenge.method, VerificationMethod::Sms);
+        assert_eq!(challenge.code, Some(21));
+        assert_eq!(challenge.cell_phone.as_deref(), Some("***1234"));
+        assert_eq!(challenge.save_browser_offered, Some(true));
+
+        let step2 = client
+            .complete_verification(" 654321 ", challenge.method, true)
+            .await
+            .unwrap();
+        assert_eq!(step2, LoginOutcome::Authenticated);
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[1].path,
+            "/HilanCenter/Public/api/LoginApi/LoginRequest"
+        );
+        assert_eq!(
+            requests[2].path,
+            "/HilanCenter/Public/api/LoginApi/LoginRequest"
+        );
+        assert!(requests[2].body.contains("verificationCode=654321"));
+        assert!(requests[2].body.contains("saveBrowser=true"));
+        assert!(requests[2].body.contains("verificationMethod=1"));
+        assert!(
+            requests[2]
+                .headers
+                .get("cookie")
+                .is_some_and(|c| c.contains("HilanLoginState=step1-token")),
+            "step 2 must reuse step 1 cookie jar"
+        );
+
+        // Verify the trusted-browser cookie was persisted to disk and reloads cleanly
+        let cookie_path =
+            crate::config::subdomain_dir(&client.config.subdomain).join("cookies.json");
+        assert!(cookie_path.exists());
+        let reloaded = load_cookie_store(&client.config, &cookie_path).unwrap();
+        assert!(
+            reloaded
+                .iter_any()
+                .any(|c| c.name() == "HilanTrustedBrowser" && c.value() == "trusted-xyz"),
+            "trusted-browser cookie must be persisted in encrypted cookie store"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn non_interactive_login_returns_structured_two_factor_error() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("2fa-non-interactive");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, _recorded) = spawn_test_server(vec![
+            http_response(
+                r#"<script>window.bootstrap={"OrgId":"4321"}</script>"#,
+                "text/html; charset=utf-8",
+            ),
+            http_response(
+                r#"{"IsFail":true,"Code":21,"IsShowVerification":true,"VerificationMethod":2,"IsShowVerificationCode":true}"#,
+                "application/json",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, false);
+        let err = client
+            .login()
+            .await
+            .expect_err("non-interactive login must fail when 2FA is required");
+
+        let two_factor = err
+            .downcast_ref::<TwoFactorRequiredError>()
+            .expect("error should downcast to TwoFactorRequiredError");
+        assert_eq!(
+            two_factor.challenge.method,
+            VerificationMethod::Authenticator
+        );
+        assert_eq!(two_factor.challenge.save_browser_offered, Some(true));
+        assert!(err.to_string().contains("shaon auth"));
+
+        let provider_err = HilanProvider::map_error("attendance_calendar_failed", err);
+        assert_eq!(provider_err.code, "two_factor_required");
+
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn verification_retry_on_invalid_and_expired_codes_and_terminal_max_attempts() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("2fa-retry-codes");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(
+                r#"<script>window.bootstrap={"OrgId":"4321"}</script>"#,
+                "text/html; charset=utf-8",
+            ),
+            // Code 22: invalid code -> VerificationRequired so caller can retry
+            http_response(
+                r#"{"IsFail":true,"Code":22,"ErrorMessage":"Invalid code"}"#,
+                "application/json",
+            ),
+            // Code 23: expired code -> VerificationRequired so caller can retry/resend
+            http_response(
+                r#"{"IsFail":true,"Code":23,"ErrorMessage":"Expired code"}"#,
+                "application/json",
+            ),
+            // ResendSms
+            http_response(r#"{"IsFail":false}"#, "application/json"),
+            // Code 25: max attempts exceeded -> terminal error
+            http_response(
+                r#"{"IsFail":true,"Code":25,"ErrorMessage":"Too many attempts"}"#,
+                "application/json",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, false);
+        let invalid = client
+            .complete_verification("000000", VerificationMethod::Sms, true)
+            .await
+            .unwrap();
+        match invalid {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.code, Some(22));
+                assert_eq!(c.save_browser_offered, None);
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        let expired = client
+            .complete_verification("111111", VerificationMethod::Sms, false)
+            .await
+            .unwrap();
+        match expired {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.code, Some(23));
+                assert_eq!(c.save_browser_offered, None);
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        client.resend_verification_sms().await.unwrap();
+
+        let err = client
+            .complete_verification("222222", VerificationMethod::Sms, true)
+            .await
+            .expect_err("max attempts exceeded should fail");
+        assert!(err
+            .to_string()
+            .contains("maximum verification attempts exceeded"));
+        assert!(
+            !err.to_string().contains("Too many attempts"),
+            "provider prose must not be copied into auth errors"
+        );
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].path,
+            "/HilanCenter/Public/api/LoginApi/ResendSms"
+        );
+        assert_eq!(requests[3].body, "{}");
+        assert!(requests[2].body.contains("saveBrowser=false"));
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn reauth_on_session_expiry_preserves_trusted_browser_cookie() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("2fa-reauth-trusted-cookie");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            // 1. Initial protected request redirects to login (session expired)
+            http_redirect("/HilanCenter/Login/Default.aspx"),
+            http_response("<html>login</html>", "text/html; charset=utf-8"),
+            // 2. Re-auth fetches homepage for OrgId
+            http_response(
+                r#"<script>window.bootstrap={"OrgId":"4321"}</script>"#,
+                "text/html; charset=utf-8",
+            ),
+            // 3. Re-auth LoginRequest succeeds without 2FA because trusted-browser cookie is sent
+            http_response_with_cookies(
+                r#"{"IsFail":false}"#,
+                "application/json",
+                &["HilanAuth=fresh-session; Path=/; HttpOnly"],
+            ),
+            // 4. Hydration
+            http_response("<html>route</html>", "text/html; charset=utf-8"),
+            http_response(r#"{"d":{}}"#, "application/json"),
+            // 5. Retried protected request succeeds
+            http_response("<html>calendar ok</html>", "text/html; charset=utf-8"),
+        ]);
+
+        let mut client = build_test_client(base_url.clone(), true);
+        // Seed the cookie store with a trusted-browser cookie (as if saved by prior 2FA login)
+        {
+            let url = reqwest::Url::parse(&base_url).unwrap();
+            let mut store = client.cookie_store.lock().unwrap();
+            store
+                .parse(
+                    "HilanTrustedBrowser=trusted-xyz; Path=/; Max-Age=2592000",
+                    &url,
+                )
+                .unwrap();
+        }
+
+        let body = client
+            .get_text(&format!(
+                "{base_url}/Hilannetv2/Attendance/calendarpage.aspx"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(body, "<html>calendar ok</html>");
+
+        let requests = recorded.lock().unwrap();
+        let login_req = requests
+            .iter()
+            .find(|r| r.path == "/HilanCenter/Public/api/LoginApi/LoginRequest")
+            .expect("expected re-auth LoginRequest");
+        assert!(
+            login_req
+                .headers
+                .get("cookie")
+                .is_some_and(|c| c.contains("HilanTrustedBrowser=trusted-xyz")),
+            "re-auth LoginRequest must still send the trusted-browser cookie"
+        );
+
+        let cookie_path =
+            crate::config::subdomain_dir(&client.config.subdomain).join("cookies.json");
+        let reloaded = load_cookie_store(&client.config, &cookie_path).unwrap();
+        assert!(
+            reloaded
+                .iter_any()
+                .any(|c| c.name() == "HilanTrustedBrowser" && c.value() == "trusted-xyz"),
+            "trusted-browser cookie must remain persisted in cookies.json after re-auth"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn fetch_org_id_falls_back_to_get_data_when_already_logged_in() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("fetch-org-id-logged-in");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_redirect("/Hilannetv2/ng/management/home"),
+            http_response("<html><body>Angular app</body></html>", "text/html"),
+            http_response(
+                r#"{"PrincipalUser":{"UserId":"12345","EmployeeId":12345,"Name":"Test","IsManager":false},"OrganizationId":"4321"}"#,
+                "application/json",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, true);
+        let org_id = client.fetch_org_id().await.unwrap();
+        assert_eq!(org_id, "4321");
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].path,
+            "/Hilannetv2/Services/Public/WS/HEmployeeStripApiapi.asmx/GetData"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn sanitize_provider_text_strips_ansi_control_chars_and_bounds_length() {
+        let dirty = "\x1b[31mLogin\x1b[0m\r\nfailed\x07\x00\t  bad\x1b]0;title\x07 input";
+        assert_eq!(
+            sanitize_provider_text(dirty, 200).as_deref(),
+            Some("Login failed bad input")
+        );
+
+        let long = "a".repeat(300);
+        let bounded = sanitize_provider_text(&long, 50).expect("bounded");
+        assert_eq!(bounded.chars().count(), 50);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn mask_phone_hint_keeps_only_last_four_digits() {
+        assert_eq!(mask_phone_hint("050-123-4567").as_deref(), Some("***4567"));
+        assert_eq!(
+            mask_phone_hint("+972 50 123 4567").as_deref(),
+            Some("***4567")
+        );
+        assert_eq!(mask_phone_hint("***1234").as_deref(), Some("***1234"));
+        assert_eq!(
+            mask_phone_hint("0501234567\x1b[31m").as_deref(),
+            Some("***4567")
+        );
+        assert_eq!(mask_phone_hint("123"), None);
+    }
+
+    #[test]
+    fn classify_login_response_distinguishes_save_browser_offered_withdrawn_and_omitted() {
+        let offered: LoginResponse = serde_json::from_str(
+            r#"{"IsFail":true,"Code":21,"IsShowVerification":true,"VerificationMethod":1,"IsShowVerificationCode":true}"#,
+        )
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", offered).unwrap() {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.save_browser_offered, Some(true));
+                assert!(c.is_save_browser_offered());
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        let withdrawn: LoginResponse = serde_json::from_str(
+            r#"{"IsFail":true,"Code":22,"IsShowVerification":true,"VerificationMethod":1,"IsShowVerificationCode":false,"SaveBrowserText":"ignored"}"#,
+        )
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", withdrawn).unwrap() {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.save_browser_offered, Some(false));
+                assert!(!c.is_save_browser_offered());
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        let omitted: LoginResponse = serde_json::from_str(
+            r#"{"IsFail":true,"Code":22,"SaveBrowserText":"Remember this browser"}"#,
+        )
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", omitted).unwrap() {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.save_browser_offered, None);
+                assert!(!c.is_save_browser_offered());
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+    }
+
+    #[test]
+    fn auth_diagnostics_never_copy_provider_prose_and_only_mask_phone_hint() {
+        const SENTINEL: &str = "UNTRUSTED_PROVIDER_PROSE_999";
+
+        // Verification challenge: only independently masked phone hint survives.
+        let challenge_login: LoginResponse = serde_json::from_str(&format!(
+            r#"{{
+                "IsFail": true,
+                "Code": 21,
+                "IsShowVerification": true,
+                "VerificationMethod": 1,
+                "ErrorMessage": "{SENTINEL}",
+                "VerificationCodeSentText": "{SENTINEL} 050-123-4567",
+                "SaveBrowserText": "{SENTINEL}",
+                "CellPhone": "050-123-4567",
+                "IsShowVerificationCode": true
+            }}"#
+        ))
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", challenge_login).unwrap() {
+            LoginOutcome::VerificationRequired(challenge) => {
+                assert_eq!(challenge.cell_phone.as_deref(), Some("***4567"));
+                let serialized = serde_json::to_string(&challenge).unwrap();
+                assert!(!serialized.contains(SENTINEL));
+                assert!(!serialized.contains("050"));
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        // Terminal auth failures: fixed local messages selected by result code, never ErrorMessage.
+        for payload in [
+            format!(r#"{{"IsFail":true,"Code":24,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"Code":25,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"Code":26,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"Code":99,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"ErrorMessage":"{SENTINEL}"}}"#),
+        ] {
+            let login: LoginResponse = serde_json::from_str(&payload).unwrap();
+            let err = classify_login_response("https://example.hilan.co.il", login)
+                .expect_err("expected login error");
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "provider prose leaked into auth error: {err}"
+            );
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn resend_sms_error_uses_fixed_local_message_and_never_copies_provider_prose() {
+        const SENTINEL: &str = "UNTRUSTED_RESEND_PROSE_999";
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("resend-sms-no-prose");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, _recorded) = spawn_test_server(vec![
+            http_response(
+                &format!(r#"{{"IsFail":true,"Code":26,"ErrorMessage":"{SENTINEL}"}}"#),
+                "application/json",
+            ),
+            http_response(
+                &format!("<html><body>{SENTINEL} login page</body></html>"),
+                "text/html; charset=utf-8",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, false);
+        let err = client
+            .resend_verification_sms()
+            .await
+            .expect_err("resend failure must return error");
+        let rendered = err.to_string();
+        assert!(rendered.contains("provider could not send the SMS"));
+        assert!(
+            !rendered.contains(SENTINEL),
+            "provider prose leaked into resend error: {rendered}"
+        );
+
+        let html_err = client
+            .resend_verification_sms()
+            .await
+            .expect_err("unexpected HTML 200 response must fail resend");
+        let html_rendered = html_err.to_string();
+        assert!(html_rendered.contains("unexpected response from provider"));
+        assert!(
+            !html_rendered.contains(SENTINEL),
+            "HTML body leaked into resend error: {html_rendered}"
+        );
+
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn sanitize_error_body_drops_html_and_stack_traces() {
+        let html = "<!DOCTYPE html><html><body>Internal Server Error <script>alert(1)</script></body></html>";
+        assert_eq!(sanitize_error_body(html), None);
+
+        let asmx_json = r#"{"Message":"Session \u001b[31mexpired\u001b[0m","StackTrace":"at Hilan.Secret.Internal()","ExceptionType":"System.Exception"}"#;
+        let sanitized = sanitize_error_body(asmx_json).expect("sanitized message");
+        assert_eq!(sanitized, "Session expired");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn sync_from_calendar_preserves_two_factor_required_from_absences_fetch() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("sync-from-calendar-2fa");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let calendar_html = r#"<html><body><form id="aspnetForm">
+            <input type="hidden" name="__VIEWSTATE" value="vs" />
+            <select name="ctl00$mp$Symbol.SymbolId">
+                <option value="0">Work Day</option>
+                <option value="120">Work From Home</option>
+            </select>
+        </form></body></html>"#;
+
+        let (base_url, handle, _recorded) = spawn_test_server(vec![
+            // 1. GET calendar page succeeds with dropdown types
+            http_response(calendar_html, "text/html; charset=utf-8"),
+            // 2. POST absences API redirects to login (session expired)
+            http_redirect("/HilanCenter/Login/Default.aspx"),
+            http_response("<html>login</html>", "text/html; charset=utf-8"),
+            // 3. Re-login fetches OrgId then hits 2FA challenge
+            http_response(
+                r#"<script>window.bootstrap={"OrgId":"4321"}</script>"#,
+                "text/html; charset=utf-8",
+            ),
+            http_response(
+                r#"{"IsFail":true,"Code":21,"IsShowVerification":true,"VerificationMethod":1}"#,
+                "application/json",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, true);
+        let subdomain = client.config.subdomain.clone();
+        let err = crate::ontology::sync_from_calendar(&mut client, &subdomain)
+            .await
+            .expect_err("sync_from_calendar must propagate TwoFactorRequiredError");
+
+        assert!(
+            err.chain()
+                .any(|cause| cause.is::<TwoFactorRequiredError>()),
+            "expected TwoFactorRequiredError in error chain, got: {err:#}"
+        );
+        assert!(
+            !crate::ontology::ontology_path(&subdomain).exists(),
+            "partial ontology cache must not be written when 2FA interrupts absences fetch"
+        );
+
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }

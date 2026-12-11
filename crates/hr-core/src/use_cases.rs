@@ -113,8 +113,8 @@ pub async fn build_overview<P: AttendanceProvider>(
 ) -> Result<OverviewData, ProviderError> {
     let identity = provider.identity().await?;
     let calendar = provider.month_calendar(month).await?;
-    let attendance_types = load_attendance_types(provider).await;
-    let fix_targets = load_fix_targets(provider, month).await;
+    let attendance_types = load_attendance_types(provider).await?;
+    let fix_targets = load_fix_targets(provider, month).await?;
     let fix_targets_by_date = group_fix_targets_by_date(fix_targets);
 
     let is_current_month = month.year() == today.year() && month.month() == today.month();
@@ -326,11 +326,79 @@ pub async fn auto_fill<P: AttendanceProvider>(
         ));
     }
 
-    let mut filled = Vec::new();
+    let mut filled: Vec<AutoFillDayResult> = Vec::new();
     for (date, change) in &candidates {
         let (status, error) = if matches!(options.mode, WriteMode::Execute) {
             match provider.submit_day(change, WriteMode::Execute).await {
                 Ok(_) => ("success".to_string(), None),
+                Err(mut err) if err.code == "two_factor_required" => {
+                    if !filled.is_empty() {
+                        let completed_days: Vec<&AutoFillDayResult> = filled
+                            .iter()
+                            .filter(|day| day.status == "success")
+                            .collect();
+                        let failed_days: Vec<&AutoFillDayResult> =
+                            filled.iter().filter(|day| day.status == "failed").collect();
+
+                        let mut progress_parts = Vec::new();
+                        if !completed_days.is_empty() {
+                            let completed_dates: Vec<&str> =
+                                completed_days.iter().map(|day| day.date.as_str()).collect();
+                            progress_parts.push(format!(
+                                "already submitting {} day(s): {}",
+                                completed_dates.len(),
+                                completed_dates.join(", ")
+                            ));
+                        }
+                        if !failed_days.is_empty() {
+                            let failed_summaries: Vec<String> = failed_days
+                                .iter()
+                                .map(|day| {
+                                    format!(
+                                        "{} ({})",
+                                        day.date,
+                                        day.error.as_deref().unwrap_or("unknown error")
+                                    )
+                                })
+                                .collect();
+                            progress_parts.push(format!(
+                                "{} failed day(s): {}",
+                                failed_summaries.len(),
+                                failed_summaries.join(", ")
+                            ));
+                        }
+                        if !progress_parts.is_empty() {
+                            err.message = format!(
+                                "{} Stopped before {} after {}.",
+                                err.message,
+                                date,
+                                progress_parts.join(" and "),
+                            );
+                        }
+
+                        let completed_json =
+                            serde_json::to_value(&completed_days).unwrap_or_default();
+                        let failed_json = serde_json::to_value(&failed_days).unwrap_or_default();
+                        match &mut err.details {
+                            Some(serde_json::Value::Object(map)) => {
+                                map.insert("completed_days".to_string(), completed_json);
+                                map.insert("failed_days".to_string(), failed_json);
+                                map.insert(
+                                    "stopped_before_date".to_string(),
+                                    serde_json::Value::String(date.clone()),
+                                );
+                            }
+                            _ => {
+                                err.details = Some(serde_json::json!({
+                                    "completed_days": completed_json,
+                                    "failed_days": failed_json,
+                                    "stopped_before_date": date,
+                                }));
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
                 Err(err) => ("failed".to_string(), Some(err.to_string())),
             }
         } else {
@@ -752,22 +820,29 @@ fn pad_or_truncate(value: &str, width: usize) -> String {
     format!("{truncated:<width$}")
 }
 
-async fn load_attendance_types<P: AttendanceProvider>(provider: &mut P) -> Vec<AttendanceType> {
+async fn load_attendance_types<P: AttendanceProvider>(
+    provider: &mut P,
+) -> Result<Vec<AttendanceType>, ProviderError> {
     match provider.attendance_types().await {
-        Ok(types) => types,
+        Ok(types) => Ok(types),
+        Err(err) if err.code == "two_factor_required" => Err(err),
         Err(err) => {
             tracing::debug!("attendance types lookup failed: {err}");
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 }
 
-async fn load_fix_targets<P: AttendanceProvider>(provider: &mut P, month: Date) -> Vec<FixTarget> {
+async fn load_fix_targets<P: AttendanceProvider>(
+    provider: &mut P,
+    month: Date,
+) -> Result<Vec<FixTarget>, ProviderError> {
     match provider.fix_targets(month).await {
-        Ok(targets) => targets,
+        Ok(targets) => Ok(targets),
+        Err(err) if err.code == "two_factor_required" => Err(err),
         Err(err) => {
             tracing::debug!("fix target lookup failed: {err}");
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 }

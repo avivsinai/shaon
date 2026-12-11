@@ -2470,6 +2470,7 @@ dependencies = [
  "jiff",
  "predicates",
  "provider-hilan",
+ "serde_json",
  "shaon-cli",
  "shaon-mcp",
  "tokio",
@@ -2492,6 +2493,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shaon-mcp",
+ "tracing",
  "tracing-subscriber",
  "zeroize",
 ]

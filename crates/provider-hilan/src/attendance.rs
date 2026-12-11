@@ -306,6 +306,11 @@ pub async fn read_calendar(client: &mut HilanClient, month: Date) -> Result<Mont
                 days = probe_month_days(client, &url, &fields, month).await?;
             }
             Err(e) => {
+                if e.chain()
+                    .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
+                {
+                    return Err(e);
+                }
                 tracing::debug!("async postback failed: {e}, falling back to day-by-day probe");
                 days = probe_month_days(client, &url, &fields, month).await?;
             }
@@ -380,6 +385,12 @@ async fn load_month_page(
             }
         }
         Err(err) => {
+            if err
+                .chain()
+                .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
+            {
+                return Err(err);
+            }
             tracing::debug!(
                 "direct month refresh to {} failed: {err}",
                 requested_month.strftime("%Y-%m")
@@ -425,6 +436,12 @@ async fn load_month_page(
             }
         }
         Err(err) => {
+            if err
+                .chain()
+                .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
+            {
+                return Err(err);
+            }
             tracing::debug!(
                 "direct dropdown jump to {} failed: {err}",
                 requested_month.strftime("%Y-%m")
