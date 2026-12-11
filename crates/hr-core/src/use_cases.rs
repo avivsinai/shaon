@@ -332,25 +332,57 @@ pub async fn auto_fill<P: AttendanceProvider>(
             match provider.submit_day(change, WriteMode::Execute).await {
                 Ok(_) => ("success".to_string(), None),
                 Err(mut err) if err.code == "two_factor_required" => {
-                    let completed_days: Vec<&AutoFillDayResult> = filled
-                        .iter()
-                        .filter(|day| day.status == "success")
-                        .collect();
-                    if !completed_days.is_empty() {
-                        let completed_dates: Vec<&str> =
-                            completed_days.iter().map(|day| day.date.as_str()).collect();
-                        err.message = format!(
-                            "{} Stopped before {} after already submitting {} day(s): {}.",
-                            err.message,
-                            date,
-                            completed_dates.len(),
-                            completed_dates.join(", "),
-                        );
+                    if !filled.is_empty() {
+                        let completed_days: Vec<&AutoFillDayResult> = filled
+                            .iter()
+                            .filter(|day| day.status == "success")
+                            .collect();
+                        let failed_days: Vec<&AutoFillDayResult> =
+                            filled.iter().filter(|day| day.status == "failed").collect();
+
+                        let mut progress_parts = Vec::new();
+                        if !completed_days.is_empty() {
+                            let completed_dates: Vec<&str> =
+                                completed_days.iter().map(|day| day.date.as_str()).collect();
+                            progress_parts.push(format!(
+                                "already submitting {} day(s): {}",
+                                completed_dates.len(),
+                                completed_dates.join(", ")
+                            ));
+                        }
+                        if !failed_days.is_empty() {
+                            let failed_summaries: Vec<String> = failed_days
+                                .iter()
+                                .map(|day| {
+                                    format!(
+                                        "{} ({})",
+                                        day.date,
+                                        day.error.as_deref().unwrap_or("unknown error")
+                                    )
+                                })
+                                .collect();
+                            progress_parts.push(format!(
+                                "{} failed day(s): {}",
+                                failed_summaries.len(),
+                                failed_summaries.join(", ")
+                            ));
+                        }
+                        if !progress_parts.is_empty() {
+                            err.message = format!(
+                                "{} Stopped before {} after {}.",
+                                err.message,
+                                date,
+                                progress_parts.join(" and "),
+                            );
+                        }
+
                         let completed_json =
                             serde_json::to_value(&completed_days).unwrap_or_default();
+                        let failed_json = serde_json::to_value(&failed_days).unwrap_or_default();
                         match &mut err.details {
                             Some(serde_json::Value::Object(map)) => {
                                 map.insert("completed_days".to_string(), completed_json);
+                                map.insert("failed_days".to_string(), failed_json);
                                 map.insert(
                                     "stopped_before_date".to_string(),
                                     serde_json::Value::String(date.clone()),
@@ -359,6 +391,7 @@ pub async fn auto_fill<P: AttendanceProvider>(
                             _ => {
                                 err.details = Some(serde_json::json!({
                                     "completed_days": completed_json,
+                                    "failed_days": failed_json,
                                     "stopped_before_date": date,
                                 }));
                             }

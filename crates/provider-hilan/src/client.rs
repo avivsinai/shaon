@@ -27,11 +27,6 @@ static ORG_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\\?"OrgId\\?"[:\s]*\\?"(\d+)\\?""#).expect("invalid OrgId regex")
 });
 
-static PHONE_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    // Match unmasked phone-like digit sequences (7+ digits, optionally with +, spaces, dashes, parens)
-    Regex::new(r"\+?\d[\d\s\-()]{5,}\d").expect("invalid phone hint regex")
-});
-
 const MAX_PROVIDER_TEXT_CHARS: usize = 200;
 
 // Static scraper selectors used in form + table parsing. Building a Selector
@@ -169,16 +164,18 @@ pub struct VerificationChallenge {
     pub method: VerificationMethod,
     /// Numeric `HLoginResultCodes` status from Hilanet (e.g. `21` sent, `22` invalid, `23` expired).
     pub code: Option<i32>,
-    /// Error or status message returned by Hilanet, if any.
-    pub message: Option<String>,
-    /// Localized text describing where the verification code was sent.
-    pub sent_text: Option<String>,
-    /// Masked phone number reported by Hilanet for SMS verification.
+    /// Independently masked phone number hint (`***NNNN`) for SMS verification.
     pub cell_phone: Option<String>,
-    /// Whether Hilanet offers a "remember this browser" option for this login.
-    pub save_browser_offered: bool,
-    /// Localized label for the "remember this browser" checkbox, if provided.
-    pub save_browser_text: Option<String>,
+    /// Whether Hilanet offered (`Some(true)`), explicitly withdrew (`Some(false)`),
+    /// or omitted (`None`) the "remember this browser" option in this response.
+    pub save_browser_offered: Option<bool>,
+}
+
+impl VerificationChallenge {
+    /// Returns `true` only when Hilanet explicitly offered to remember this browser.
+    pub fn is_save_browser_offered(&self) -> bool {
+        self.save_browser_offered == Some(true)
+    }
 }
 
 /// Outcome of a Hilanet login or 2-step verification request.
@@ -217,20 +214,14 @@ struct LoginResponse {
     is_show_captcha: Option<bool>,
     #[serde(rename = "Code")]
     code: Option<i32>,
-    #[serde(rename = "ErrorMessage")]
-    error_message: Option<String>,
     #[serde(rename = "IsShowVerification")]
     is_show_verification: Option<bool>,
     #[serde(rename = "IsShowSmsLogin")]
     is_show_sms_login: Option<bool>,
     #[serde(rename = "VerificationMethod")]
     verification_method: Option<i32>,
-    #[serde(rename = "VerificationCodeSentText")]
-    verification_code_sent_text: Option<String>,
     #[serde(rename = "CellPhone")]
     cell_phone: Option<String>,
-    #[serde(rename = "SaveBrowserText")]
-    save_browser_text: Option<String>,
     #[serde(rename = "IsShowVerificationCode")]
     is_show_verification_code: Option<bool>,
 }
@@ -239,8 +230,8 @@ struct LoginResponse {
 struct ResendSmsResponse {
     #[serde(rename = "IsFail")]
     is_fail: Option<bool>,
-    #[serde(rename = "ErrorMessage")]
-    error_message: Option<String>,
+    #[serde(rename = "Code")]
+    code: Option<i32>,
 }
 
 fn strip_ansi_sequences(input: &str) -> String {
@@ -324,29 +315,6 @@ pub fn mask_phone_hint(input: &str) -> Option<String> {
     Some(format!("***{}", &digits[digits.len() - 4..]))
 }
 
-fn sanitize_sent_text(
-    sent_text: Option<String>,
-    raw_phone: Option<&str>,
-    masked_phone: Option<&str>,
-) -> Option<String> {
-    let mut text = sent_text?;
-    if let (Some(raw), Some(masked)) = (raw_phone.map(str::trim), masked_phone) {
-        if !raw.is_empty() && raw != masked {
-            text = text.replace(raw, masked);
-        }
-    }
-    let redacted = PHONE_HINT_RE.replace_all(&text, |caps: &regex::Captures<'_>| {
-        let matched = &caps[0];
-        let digits: String = matched.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 7 {
-            format!("***{}", &digits[digits.len() - 4..])
-        } else {
-            matched.to_string()
-        }
-    });
-    sanitize_provider_text(&redacted, MAX_PROVIDER_TEXT_CHARS)
-}
-
 fn sanitize_error_body(body: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -373,23 +341,14 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
         );
     }
 
-    let sanitized_error = login
-        .error_message
-        .as_deref()
-        .and_then(|m| sanitize_provider_text(m, MAX_PROVIDER_TEXT_CHARS));
-
     match login.code {
         Some(
             LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS | LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS_EXCEEDED,
         ) => {
-            let msg = sanitized_error
-                .unwrap_or_else(|| "Maximum verification attempts exceeded".to_string());
-            bail!("Verification failed: {msg}");
+            bail!("Verification failed: maximum verification attempts exceeded.");
         }
         Some(LOGIN_CODE_VERIFICATION_SEND_ERROR) => {
-            let msg = sanitized_error
-                .unwrap_or_else(|| "Hilan failed to send the verification code".to_string());
-            bail!("Verification code send error: {msg}");
+            bail!("Verification code send error: Hilan could not send the verification code.");
         }
         _ => {}
     }
@@ -409,28 +368,14 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
         if method == VerificationMethod::None && login.is_show_sms_login == Some(true) {
             method = VerificationMethod::Sms;
         }
-        let save_browser_text = login
-            .save_browser_text
-            .as_deref()
-            .and_then(|s| sanitize_provider_text(s, MAX_PROVIDER_TEXT_CHARS));
-        let save_browser_offered = login
-            .is_show_verification_code
-            .unwrap_or(save_browser_text.is_some());
+        let save_browser_offered = login.is_show_verification_code;
         let masked_phone = login.cell_phone.as_deref().and_then(mask_phone_hint);
-        let sent_text = sanitize_sent_text(
-            login.verification_code_sent_text,
-            login.cell_phone.as_deref(),
-            masked_phone.as_deref(),
-        );
 
         return Ok(LoginOutcome::VerificationRequired(VerificationChallenge {
             method,
             code: login.code,
-            message: sanitized_error,
-            sent_text,
             cell_phone: masked_phone,
             save_browser_offered,
-            save_browser_text,
         }));
     }
 
@@ -445,9 +390,11 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
                     base_url
                 );
             }
-            _ => {
-                let msg = sanitized_error.unwrap_or_else(|| "Unknown login error".to_string());
-                bail!("Login failed: {msg}");
+            Some(code) => {
+                bail!("Login failed (code {code}). Check your credentials and try again.");
+            }
+            None => {
+                bail!("Login failed. Check your credentials and try again.");
             }
         }
     }
@@ -723,15 +670,23 @@ impl HilanClient {
         if !status.is_success() {
             bail!("Resend verification SMS failed with HTTP {status}");
         }
-        if let Ok(parsed) = serde_json::from_str::<ResendSmsResponse>(&body) {
-            if parsed.is_fail == Some(true) {
-                let msg = parsed
-                    .error_message
-                    .as_deref()
-                    .and_then(|m| sanitize_provider_text(m, MAX_PROVIDER_TEXT_CHARS))
-                    .unwrap_or_else(|| "Unable to resend verification SMS".to_string());
-                bail!("Resend verification SMS failed: {msg}");
-            }
+        if body.trim().is_empty() {
+            return Ok(());
+        }
+        let parsed: ResendSmsResponse = serde_json::from_str(&body).map_err(|_| {
+            anyhow!("Resend verification SMS failed: unexpected response from provider.")
+        })?;
+        if parsed.is_fail == Some(true) {
+            let reason = match parsed.code {
+                Some(
+                    LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS
+                    | LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS_EXCEEDED,
+                ) => "maximum verification attempts exceeded",
+                Some(LOGIN_CODE_VERIFICATION_SEND_ERROR) => "provider could not send the SMS",
+                Some(LOGIN_CODE_TEMP_LOCKOUT) => "temporarily locked out; try again later",
+                _ => "unable to resend verification SMS",
+            };
+            bail!("Resend verification SMS failed: {reason}.");
         }
         Ok(())
     }
@@ -778,7 +733,10 @@ impl HilanClient {
             .context("POST login request")?;
         drop(pw);
 
-        let login: LoginResponse = resp.json().await.context("parse login response")?;
+        let login: LoginResponse = resp
+            .json()
+            .await
+            .map_err(|_| anyhow!("Unexpected login response from provider."))?;
         let outcome = classify_login_response(&self.base_url, login)?;
 
         if matches!(outcome, LoginOutcome::Authenticated) {
@@ -3805,13 +3763,8 @@ mod tests {
 
         assert_eq!(challenge.method, VerificationMethod::Sms);
         assert_eq!(challenge.code, Some(21));
-        assert_eq!(challenge.sent_text.as_deref(), Some("Code sent to ***1234"));
         assert_eq!(challenge.cell_phone.as_deref(), Some("***1234"));
-        assert!(challenge.save_browser_offered);
-        assert_eq!(
-            challenge.save_browser_text.as_deref(),
-            Some("Remember this browser")
-        );
+        assert_eq!(challenge.save_browser_offered, Some(true));
 
         let step2 = client
             .complete_verification(" 654321 ", challenge.method, true)
@@ -3889,7 +3842,7 @@ mod tests {
             two_factor.challenge.method,
             VerificationMethod::Authenticator
         );
-        assert!(two_factor.challenge.save_browser_offered);
+        assert_eq!(two_factor.challenge.save_browser_offered, Some(true));
         assert!(err.to_string().contains("shaon auth"));
 
         let provider_err = HilanProvider::map_error("attendance_calendar_failed", err);
@@ -3939,7 +3892,7 @@ mod tests {
         match invalid {
             LoginOutcome::VerificationRequired(c) => {
                 assert_eq!(c.code, Some(22));
-                assert_eq!(c.message.as_deref(), Some("Invalid code"));
+                assert_eq!(c.save_browser_offered, None);
             }
             LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
         }
@@ -3951,7 +3904,7 @@ mod tests {
         match expired {
             LoginOutcome::VerificationRequired(c) => {
                 assert_eq!(c.code, Some(23));
-                assert_eq!(c.message.as_deref(), Some("Expired code"));
+                assert_eq!(c.save_browser_offered, None);
             }
             LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
         }
@@ -3962,7 +3915,13 @@ mod tests {
             .complete_verification("222222", VerificationMethod::Sms, true)
             .await
             .expect_err("max attempts exceeded should fail");
-        assert!(err.to_string().contains("Too many attempts"));
+        assert!(err
+            .to_string()
+            .contains("maximum verification attempts exceeded"));
+        assert!(
+            !err.to_string().contains("Too many attempts"),
+            "provider prose must not be copied into auth errors"
+        );
 
         let requests = recorded.lock().unwrap();
         assert_eq!(requests[3].method, "POST");
@@ -4120,30 +4079,136 @@ mod tests {
     }
 
     #[test]
-    fn classify_login_response_sanitizes_messages_and_masks_phone_hints() {
-        let login: LoginResponse = serde_json::from_str(
-            r#"{
+    fn classify_login_response_distinguishes_save_browser_offered_withdrawn_and_omitted() {
+        let offered: LoginResponse = serde_json::from_str(
+            r#"{"IsFail":true,"Code":21,"IsShowVerification":true,"VerificationMethod":1,"IsShowVerificationCode":true}"#,
+        )
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", offered).unwrap() {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.save_browser_offered, Some(true));
+                assert!(c.is_save_browser_offered());
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        let withdrawn: LoginResponse = serde_json::from_str(
+            r#"{"IsFail":true,"Code":22,"IsShowVerification":true,"VerificationMethod":1,"IsShowVerificationCode":false,"SaveBrowserText":"ignored"}"#,
+        )
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", withdrawn).unwrap() {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.save_browser_offered, Some(false));
+                assert!(!c.is_save_browser_offered());
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+
+        let omitted: LoginResponse = serde_json::from_str(
+            r#"{"IsFail":true,"Code":22,"SaveBrowserText":"Remember this browser"}"#,
+        )
+        .unwrap();
+        match classify_login_response("https://example.hilan.co.il", omitted).unwrap() {
+            LoginOutcome::VerificationRequired(c) => {
+                assert_eq!(c.save_browser_offered, None);
+                assert!(!c.is_save_browser_offered());
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+    }
+
+    #[test]
+    fn auth_diagnostics_never_copy_provider_prose_and_only_mask_phone_hint() {
+        const SENTINEL: &str = "UNTRUSTED_PROVIDER_PROSE_999";
+
+        // Verification challenge: only independently masked phone hint survives.
+        let challenge_login: LoginResponse = serde_json::from_str(&format!(
+            r#"{{
                 "IsFail": true,
                 "Code": 21,
                 "IsShowVerification": true,
                 "VerificationMethod": 1,
-                "ErrorMessage": "\u001b[31mBad code\u001b[0m\r\nretry",
-                "VerificationCodeSentText": "Code sent to 050-123-4567\u001b[2J",
+                "ErrorMessage": "{SENTINEL}",
+                "VerificationCodeSentText": "{SENTINEL} 050-123-4567",
+                "SaveBrowserText": "{SENTINEL}",
                 "CellPhone": "050-123-4567",
                 "IsShowVerificationCode": true
-            }"#,
-        )
+            }}"#
+        ))
         .unwrap();
-
-        let outcome = classify_login_response("https://example.hilan.co.il", login).unwrap();
-        match outcome {
+        match classify_login_response("https://example.hilan.co.il", challenge_login).unwrap() {
             LoginOutcome::VerificationRequired(challenge) => {
                 assert_eq!(challenge.cell_phone.as_deref(), Some("***4567"));
-                assert_eq!(challenge.sent_text.as_deref(), Some("Code sent to ***4567"));
-                assert_eq!(challenge.message.as_deref(), Some("Bad code retry"));
+                let serialized = serde_json::to_string(&challenge).unwrap();
+                assert!(!serialized.contains(SENTINEL));
+                assert!(!serialized.contains("050"));
             }
             LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
         }
+
+        // Terminal auth failures: fixed local messages selected by result code, never ErrorMessage.
+        for payload in [
+            format!(r#"{{"IsFail":true,"Code":24,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"Code":25,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"Code":26,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"Code":99,"ErrorMessage":"{SENTINEL}"}}"#),
+            format!(r#"{{"IsFail":true,"ErrorMessage":"{SENTINEL}"}}"#),
+        ] {
+            let login: LoginResponse = serde_json::from_str(&payload).unwrap();
+            let err = classify_login_response("https://example.hilan.co.il", login)
+                .expect_err("expected login error");
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "provider prose leaked into auth error: {err}"
+            );
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn resend_sms_error_uses_fixed_local_message_and_never_copies_provider_prose() {
+        const SENTINEL: &str = "UNTRUSTED_RESEND_PROSE_999";
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("resend-sms-no-prose");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (base_url, handle, _recorded) = spawn_test_server(vec![
+            http_response(
+                &format!(r#"{{"IsFail":true,"Code":26,"ErrorMessage":"{SENTINEL}"}}"#),
+                "application/json",
+            ),
+            http_response(
+                &format!("<html><body>{SENTINEL} login page</body></html>"),
+                "text/html; charset=utf-8",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, false);
+        let err = client
+            .resend_verification_sms()
+            .await
+            .expect_err("resend failure must return error");
+        let rendered = err.to_string();
+        assert!(rendered.contains("provider could not send the SMS"));
+        assert!(
+            !rendered.contains(SENTINEL),
+            "provider prose leaked into resend error: {rendered}"
+        );
+
+        let html_err = client
+            .resend_verification_sms()
+            .await
+            .expect_err("unexpected HTML 200 response must fail resend");
+        let html_rendered = html_err.to_string();
+        assert!(html_rendered.contains("unexpected response from provider"));
+        assert!(
+            !html_rendered.contains(SENTINEL),
+            "HTML body leaked into resend error: {html_rendered}"
+        );
+
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -4154,7 +4219,6 @@ mod tests {
         let asmx_json = r#"{"Message":"Session \u001b[31mexpired\u001b[0m","StackTrace":"at Hilan.Secret.Internal()","ExceptionType":"System.Exception"}"#;
         let sanitized = sanitize_error_body(asmx_json).expect("sanitized message");
         assert_eq!(sanitized, "Session expired");
-        assert!(!sanitized.contains("StackTrace"));
     }
 
     #[allow(clippy::await_holding_lock)]

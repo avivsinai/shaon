@@ -641,4 +641,126 @@ async fn auto_fill_reports_completed_days_when_stopped_for_two_factor() {
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0]["date"], "2026-04-05 Sun");
     assert_eq!(completed[0]["status"], "success");
+    assert_eq!(
+        details["failed_days"]
+            .as_array()
+            .expect("failed_days array")
+            .len(),
+        0
+    );
+}
+
+struct FailureThenTwoFactorSubmitProvider {
+    calls: usize,
+}
+
+#[async_trait::async_trait]
+impl AttendanceProvider for FailureThenTwoFactorSubmitProvider {
+    async fn identity(&mut self) -> Result<shaon::core::UserIdentity, ProviderError> {
+        unreachable!()
+    }
+
+    async fn month_calendar(&mut self, _month: Date) -> Result<MonthCalendar, ProviderError> {
+        unreachable!()
+    }
+
+    async fn attendance_types(&mut self) -> Result<Vec<AttendanceType>, ProviderError> {
+        unreachable!()
+    }
+
+    async fn fix_targets(&mut self, _month: Date) -> Result<Vec<FixTarget>, ProviderError> {
+        unreachable!()
+    }
+
+    async fn submit_day(
+        &mut self,
+        _change: &AttendanceChange,
+        _mode: WriteMode,
+    ) -> Result<WritePreview, ProviderError> {
+        self.calls += 1;
+        if self.calls == 1 {
+            Err(ProviderError::new(
+                "attendance_submit_outcome_unknown",
+                "async write outcome unknown: empty delta",
+            ))
+        } else {
+            Err(ProviderError::new(
+                "two_factor_required",
+                "Two-factor verification (SMS) required.",
+            ))
+        }
+    }
+
+    async fn fix_day(
+        &mut self,
+        _target: &FixTarget,
+        _change: &AttendanceChange,
+        _mode: WriteMode,
+    ) -> Result<WritePreview, ProviderError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn auto_fill_preserves_prior_failed_days_when_stopped_for_two_factor() {
+    let calendar = MonthCalendar {
+        month: Date::new(2026, 4, 1).unwrap(),
+        employee_id: "e-1".to_string(),
+        days: vec![
+            shaon::core::CalendarDay {
+                date: Date::new(2026, 4, 5).unwrap(),
+                day_name: "Sun".to_string(),
+                has_error: false,
+                error_message: None,
+                entry_time: None,
+                exit_time: None,
+                attendance_type: None,
+                total_hours: None,
+                source: Default::default(),
+            },
+            shaon::core::CalendarDay {
+                date: Date::new(2026, 4, 6).unwrap(),
+                day_name: "Mon".to_string(),
+                has_error: false,
+                error_message: None,
+                entry_time: None,
+                exit_time: None,
+                attendance_type: None,
+                total_hours: None,
+                source: Default::default(),
+            },
+        ],
+    };
+
+    let mut provider = FailureThenTwoFactorSubmitProvider { calls: 0 };
+    let err = auto_fill(
+        &mut provider,
+        &calendar,
+        AutoFillOptions {
+            type_code: Some("0".to_string()),
+            type_display: "work day".to_string(),
+            hours: None,
+            include_weekends: false,
+            mode: WriteMode::Execute,
+            max_days: 10,
+            today: Date::new(2026, 4, 10).unwrap(),
+        },
+    )
+    .await
+    .expect_err("auto_fill must stop on two_factor_required");
+
+    assert_eq!(err.code, "two_factor_required");
+    assert!(err.message.contains("2026-04-05"));
+    assert!(err.message.contains("outcome unknown"));
+    let details = err.details.expect("details present");
+    let failed = details["failed_days"]
+        .as_array()
+        .expect("failed_days array");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["date"], "2026-04-05 Sun");
+    assert_eq!(failed[0]["status"], "failed");
+    assert!(failed[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("outcome unknown"));
 }

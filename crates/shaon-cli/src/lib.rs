@@ -684,8 +684,20 @@ pub async fn run() -> Result<()> {
 fn two_factor_json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
     if let Some(provider_err) = err
         .chain()
-        .find_map(|cause| cause.downcast_ref::<ProviderError>())
-        .filter(|e| e.code == "two_factor_required")
+        .find_map(|cause| {
+            cause.downcast_ref::<ProviderError>().or_else(|| {
+                cause
+                    .downcast_ref::<RenderedProviderError>()
+                    .map(|rendered| &rendered.provider_error)
+            })
+        })
+        .filter(|e| {
+            e.code == "two_factor_required"
+                || e.details
+                    .as_ref()
+                    .and_then(|d| d.get("two_factor_required"))
+                    .is_some()
+        })
     {
         return Some(serde_json::json!({
             "error": {
@@ -717,13 +729,10 @@ fn two_factor_json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
 }
 
 fn build_log_filter(verbose: bool, quiet: bool) -> tracing_subscriber::EnvFilter {
-    let base = if verbose {
-        "debug"
-    } else if quiet {
-        "error"
-    } else {
-        "info"
-    };
+    if quiet && !verbose {
+        return tracing_subscriber::EnvFilter::new("error");
+    }
+    let base = if verbose { "debug" } else { "info" };
     tracing_subscriber::EnvFilter::new(format!(
         "{base},cookie_store=warn,reqwest_cookie_store=warn,hyper=warn,hyper_util=warn,h2=warn"
     ))
@@ -905,7 +914,7 @@ async fn complete_interactive_verification(
     let mut resend_limiter = ResendLimiter::new(MAX_SMS_RESENDS, SMS_RESEND_COOLDOWN);
 
     loop {
-        if challenge.save_browser_offered && save_browser_decision.is_none() {
+        if challenge.is_save_browser_offered() && save_browser_decision.is_none() {
             save_browser_decision = Some(prompt_save_browser()?);
         }
 
@@ -965,7 +974,8 @@ async fn complete_interactive_verification(
         }
 
         attempts += 1;
-        let should_save = challenge.save_browser_offered && save_browser_decision.unwrap_or(false);
+        let should_save =
+            challenge.is_save_browser_offered() && save_browser_decision.unwrap_or(false);
         let outcome = client
             .complete_verification_with_password(password, code, challenge.method, should_save)
             .await;
@@ -977,12 +987,7 @@ async fn complete_interactive_verification(
                 return Ok(());
             }
             LoginOutcome::VerificationRequired(next) => {
-                let reason = next.message.clone().unwrap_or_else(|| match next.code {
-                    Some(22) => "Invalid verification code.".to_string(),
-                    Some(23) => "Verification code expired.".to_string(),
-                    _ => "Verification code was not accepted.".to_string(),
-                });
-                eprintln!("{reason}");
+                eprintln!("{}", verification_retry_message(next.code));
                 challenge = merge_verification_challenge(&challenge, next);
                 if attempts >= MAX_VERIFICATION_ATTEMPTS {
                     bail!("Too many verification attempts. Re-run `shaon auth` to try again.");
@@ -992,34 +997,34 @@ async fn complete_interactive_verification(
     }
 }
 
+fn verification_retry_message(code: Option<i32>) -> &'static str {
+    match code {
+        Some(20) => "Verification code is required.",
+        Some(22) => "Invalid verification code.",
+        Some(23) => "Verification code expired.",
+        _ => "Verification code was not accepted.",
+    }
+}
+
 fn print_verification_banner(challenge: &VerificationChallenge, save_browser_flag: bool) {
-    if let Some(sent_text) = &challenge.sent_text {
-        match &challenge.cell_phone {
-            Some(phone) if !sent_text.contains(phone) => {
-                eprintln!("{sent_text} {phone}");
-            }
-            _ => eprintln!("{sent_text}"),
+    match (challenge.method, &challenge.cell_phone) {
+        (VerificationMethod::Sms, Some(phone)) => {
+            eprintln!("Two-step verification required. A code was sent via SMS to {phone}.");
         }
-    } else {
-        match (challenge.method, &challenge.cell_phone) {
-            (VerificationMethod::Sms, Some(phone)) => {
-                eprintln!("Two-step verification required. A code was sent via SMS to {phone}.");
-            }
-            (VerificationMethod::Sms, None) => {
-                eprintln!("Two-step verification required. A code was sent via SMS.");
-            }
-            (VerificationMethod::Authenticator, _) => {
-                eprintln!(
-                    "Two-step verification required. Enter the code from your authenticator app."
-                );
-            }
-            _ => {
-                eprintln!("Two-step verification required.");
-            }
+        (VerificationMethod::Sms, None) => {
+            eprintln!("Two-step verification required. A code was sent via SMS.");
+        }
+        (VerificationMethod::Authenticator, _) => {
+            eprintln!(
+                "Two-step verification required. Enter the code from your authenticator app."
+            );
+        }
+        _ => {
+            eprintln!("Two-step verification required.");
         }
     }
 
-    if save_browser_flag && challenge.save_browser_offered {
+    if save_browser_flag && challenge.is_save_browser_offered() {
         eprintln!("This browser will be remembered for future logins (--save-browser).");
     }
 }
@@ -1035,13 +1040,8 @@ fn merge_verification_challenge(
             next.method
         },
         code: next.code,
-        message: next.message,
-        sent_text: next.sent_text.or_else(|| previous.sent_text.clone()),
         cell_phone: next.cell_phone.or_else(|| previous.cell_phone.clone()),
-        save_browser_offered: next.save_browser_offered || previous.save_browser_offered,
-        save_browser_text: next
-            .save_browser_text
-            .or_else(|| previous.save_browser_text.clone()),
+        save_browser_offered: next.save_browser_offered.or(previous.save_browser_offered),
     }
 }
 
@@ -2052,15 +2052,34 @@ fn attendance_source_label(source: hr_core::AttendanceSource) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+struct RenderedProviderError {
+    rendered: String,
+    provider_error: ProviderError,
+}
+
+impl std::fmt::Display for RenderedProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.rendered)
+    }
+}
+
+impl std::error::Error for RenderedProviderError {}
+
 fn provider_error(err: ProviderError) -> anyhow::Error {
     if err.code == "two_factor_required" {
         return anyhow::Error::new(err);
     }
     if err.code == "attendance_fix_partial_commit" {
-        if let Some(details) = err.details.as_ref() {
-            if let Some(rendered) = render_partial_commit_message(&err.message, details) {
-                return anyhow::anyhow!(rendered);
-            }
+        if let Some(rendered) = err
+            .details
+            .as_ref()
+            .and_then(|details| render_partial_commit_message(&err.message, details))
+        {
+            return anyhow::Error::new(RenderedProviderError {
+                rendered,
+                provider_error: err,
+            });
         }
     }
     anyhow::anyhow!("{err}")
@@ -2110,6 +2129,14 @@ fn render_partial_commit_message(headline: &str, details: &serde_json::Value) ->
                 .unwrap_or("not_attempted");
             out.push_str(&format!("\n  - {key} ({outcome}): {label}"));
         }
+    }
+    if let Some(action) = details
+        .get("two_factor_required")
+        .and_then(|tf| tf.get("action"))
+        .and_then(|v| v.as_str())
+    {
+        out.push_str("\n\nTwo-factor verification required:\n  ");
+        out.push_str(action);
     }
     out.push_str(
         "\n\nHilan state may be inconsistent. Open the attendance calendar for this date and verify before retrying.",
@@ -2261,9 +2288,6 @@ mod tests {
             }
             other => panic!("unexpected command shape: {other:?}"),
         }
-
-        let removed_flag = Cli::try_parse_from(["shaon", "auth", "--no-save-browser"]);
-        assert!(removed_flag.is_err());
     }
 
     #[test]
@@ -2360,11 +2384,8 @@ mod tests {
         let challenge = VerificationChallenge {
             method: VerificationMethod::Sms,
             code: Some(21),
-            message: None,
-            sent_text: None,
             cell_phone: Some("***1234".to_string()),
-            save_browser_offered: true,
-            save_browser_text: None,
+            save_browser_offered: Some(true),
         };
         let direct_err: anyhow::Error = TwoFactorRequiredError { challenge }.into();
         let direct_json = two_factor_json_error(&direct_err).expect("should serialize");
@@ -2373,44 +2394,84 @@ mod tests {
             direct_json["error"]["details"]["verification_method"],
             "sms"
         );
+        assert_eq!(
+            direct_json["error"]["details"]["save_browser_offered"],
+            true
+        );
 
         let mapped = HilanProvider::map_error("attendance_calendar_failed", direct_err);
         let wrapped = provider_error(mapped);
         let wrapped_json = two_factor_json_error(&wrapped).expect("should preserve ProviderError");
         assert_eq!(wrapped_json["error"]["code"], "two_factor_required");
+
+        let partial_commit = ProviderError::new(
+            "attendance_fix_partial_commit",
+            "partial commit while fixing 2026-04-09",
+        )
+        .with_details(serde_json::json!({
+            "partial_commit": {
+                "completed_steps": [{"key": "clear_error", "outcome": "committed", "label": "clear error"}],
+                "failed_step": {"key": "load_calendar_context", "outcome": "failed_rejected", "label": "reload"},
+                "remaining_steps": [],
+            },
+            "two_factor_required": {
+                "verification_method": "sms",
+                "save_browser_offered": true,
+                "action": "Run `shaon auth` in an interactive terminal to complete verification.",
+            },
+        }));
+        let partial_wrapped = provider_error(partial_commit);
+        assert!(partial_wrapped.to_string().contains("shaon auth"));
+        assert!(partial_wrapped.source().is_none());
+        let partial_json =
+            two_factor_json_error(&partial_wrapped).expect("should serialize partial commit 2FA");
+        assert_eq!(
+            partial_json["error"]["code"],
+            "attendance_fix_partial_commit"
+        );
+        assert!(partial_json["error"]["details"]["partial_commit"].is_object());
+        assert_eq!(
+            partial_json["error"]["details"]["two_factor_required"]["verification_method"],
+            "sms"
+        );
     }
 
     #[test]
-    fn merge_verification_challenge_preserves_initial_method_and_save_browser() {
+    fn merge_verification_challenge_carries_omitted_offer_and_clears_explicit_false() {
         let initial = VerificationChallenge {
             method: VerificationMethod::Sms,
             code: Some(21),
-            message: None,
-            sent_text: Some("Code sent".to_string()),
             cell_phone: Some("***1234".to_string()),
-            save_browser_offered: true,
-            save_browser_text: Some("Remember this browser".to_string()),
-        };
-        let retry = VerificationChallenge {
-            method: VerificationMethod::None,
-            code: Some(22),
-            message: Some("Invalid code".to_string()),
-            sent_text: None,
-            cell_phone: None,
-            save_browser_offered: false,
-            save_browser_text: None,
+            save_browser_offered: Some(true),
         };
 
-        let merged = merge_verification_challenge(&initial, retry);
-        assert_eq!(merged.method, VerificationMethod::Sms);
-        assert_eq!(merged.code, Some(22));
-        assert_eq!(merged.message.as_deref(), Some("Invalid code"));
-        assert_eq!(merged.cell_phone.as_deref(), Some("***1234"));
-        assert!(merged.save_browser_offered);
-        assert_eq!(
-            merged.save_browser_text.as_deref(),
-            Some("Remember this browser")
-        );
+        // Omitted offer (None) preserves the earlier offer.
+        let omitted = VerificationChallenge {
+            method: VerificationMethod::None,
+            code: Some(22),
+            cell_phone: None,
+            save_browser_offered: None,
+        };
+        let merged_omitted = merge_verification_challenge(&initial, omitted);
+        assert_eq!(merged_omitted.method, VerificationMethod::Sms);
+        assert_eq!(merged_omitted.code, Some(22));
+        assert_eq!(merged_omitted.cell_phone.as_deref(), Some("***1234"));
+        assert_eq!(merged_omitted.save_browser_offered, Some(true));
+        assert!(merged_omitted.is_save_browser_offered());
+
+        // Explicit false clears the earlier offer.
+        let withdrawn = VerificationChallenge {
+            method: VerificationMethod::None,
+            code: Some(22),
+            cell_phone: None,
+            save_browser_offered: Some(false),
+        };
+        let merged_withdrawn = merge_verification_challenge(&initial, withdrawn);
+        assert_eq!(merged_withdrawn.method, VerificationMethod::Sms);
+        assert_eq!(merged_withdrawn.code, Some(22));
+        assert_eq!(merged_withdrawn.cell_phone.as_deref(), Some("***1234"));
+        assert_eq!(merged_withdrawn.save_browser_offered, Some(false));
+        assert!(!merged_withdrawn.is_save_browser_offered());
     }
 
     #[test]
