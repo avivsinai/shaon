@@ -3267,6 +3267,19 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    fn with_project_picker(html: String, employee_id: &str, date: Date, row_name: &str) -> String {
+        let picker = input_field(
+            &format!(
+                "ctl00$mp$RG_Days_{}_{:04}_{:02}$cellOf_Project.ProjectForView_EmployeeReports_{row_name}$ctl00",
+                employee_id,
+                date.year(),
+                date.month()
+            ),
+            "Type project code/name",
+        );
+        html.replace("</form>", &format!("{picker}</form>"))
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn submit_day_with_project_resolves_and_posts_project_fields() {
@@ -3284,7 +3297,12 @@ mod tests {
             async_delta_response(&[(
                 "updatePanel",
                 "calendarGrid",
-                &calendar_selection_html(employee_id, date, false, employee_short_id),
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, false, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
             )]),
             http_response(
                 r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
@@ -3449,26 +3467,41 @@ mod tests {
                 r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
                 "application/json",
             ),
-            // 2: GET error wizard form
+            // 2: GET error wizard form (with Project picker)
             http_response(
-                &error_wizard_form_html(employee_id),
+                &with_project_picker(
+                    error_wizard_form_html(employee_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
                 "text/html; charset=utf-8",
             ),
             // 3: POST error wizard clear
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
             // 4: GET calendar form
             http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
-            // 5: POST RefreshSelectedDays (returns conflicting absence row)
+            // 5: POST RefreshSelectedDays (returns conflicting absence row + Project picker)
             async_delta_response(&[(
                 "updatePanel",
                 "calendarGrid",
-                &calendar_selection_html(employee_id, date, true, employee_short_id),
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, true, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
             )]),
             // 6: POST delete conflicting absence
             async_delta_response(&[(
                 "updatePanel",
                 "calendarGrid",
-                &calendar_selection_html(employee_id, date, false, employee_short_id),
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, false, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
             )]),
             // 7: POST calendar save with project
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
@@ -3509,6 +3542,115 @@ mod tests {
                 .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value")
                 .map(String::as_str),
             Some("1001")
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_rejects_project_when_calendar_row_lacks_picker_before_deleting_conflict() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-missing-picker-no-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Calendar selection HTML has NO Project picker input and HAS a conflicting absence row.
+        // Only 3 responses are queued (GET calendar, RefreshSelectedDays, GetProjects):
+        // submit_day must fail BEFORE sending any delete request.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, employee_short_id),
+            )]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("missing project picker must fail before conflict deletion");
+
+        assert!(err.message.contains("does not expose a Project picker"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3, "no delete or save POST may be sent");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn error_wizard_rejects_project_before_first_write_when_picker_is_absent() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("wizard-missing-picker-no-write");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Error wizard HTML has NO Project picker. Only 3 responses are queued
+        // (bootstrap, GetProjects, GET error wizard): must reject before any POST.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            http_response(
+                &error_wizard_form_html(employee_id),
+                "text/html; charset=utf-8",
+            ),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let mut change = change_to_work_from_home(date);
+        change.project = Some("1001".to_string());
+        let err = provider
+            .fix_day(&missing_report_target(date), &change, WriteMode::Execute)
+            .await
+            .expect_err("error wizard without Project picker must reject before first write");
+
+        assert!(err.message.contains("does not expose a Project picker"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "must not submit wizard POST when picker is absent"
         );
 
         drop(requests);

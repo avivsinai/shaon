@@ -251,6 +251,8 @@ pub struct SubmitPreview {
     pub payload_display: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_project_id: Option<String>,
     pub executed: bool,
 }
 
@@ -1300,9 +1302,10 @@ pub(crate) async fn submit_day_with_context_and_project(
     execute: bool,
     mut context: CalendarSubmitContext,
 ) -> Result<SubmitPreview> {
-    // Resolve any requested project BEFORE deleting conflicting absence rows
-    // so a bad project code or lookup error never leaves an absence deleted
-    // without submitting the replacement.
+    // Resolve any requested project AND validate the target row + project picker
+    // BEFORE deleting conflicting absence rows so a bad project code, ambiguous
+    // row, or missing picker never leaves an absence deleted without submitting
+    // the replacement.
     let owned_project = match (pre_resolved_project, &submit.project) {
         (Some(_), _) => None,
         (None, Some(query)) => Some(
@@ -1311,6 +1314,37 @@ pub(crate) async fn submit_day_with_context_and_project(
         (None, None) => None,
     };
     let resolved_project = pre_resolved_project.or(owned_project.as_ref());
+
+    if submit.project.is_some() {
+        let projected_context = match submit.attendance_type_code.as_deref() {
+            Some(desired_type_code) => {
+                let conflicting_ids: std::collections::BTreeSet<String> =
+                    conflicting_absence_reports(&context, desired_type_code)
+                        .into_iter()
+                        .map(|r| r.object_id)
+                        .collect();
+                let mut projected = context.clone();
+                projected
+                    .reports
+                    .retain(|r| !conflicting_ids.contains(&r.object_id));
+                projected
+            }
+            None => context.clone(),
+        };
+        let (_, expected_row) = calendar_submit_target(&projected_context, submit)?;
+        if !has_project_picker(
+            &context.fields,
+            &context.employee_id,
+            submit.date,
+            expected_row,
+        ) {
+            bail!(
+                "Hilan calendar form for {} does not expose a Project picker on {}; cannot apply --project.",
+                submit.date.strftime("%Y-%m-%d"),
+                expected_row
+            );
+        }
+    }
 
     let mut steps = Vec::new();
     let mut deleted_conflict = false;
@@ -1328,8 +1362,7 @@ pub(crate) async fn submit_day_with_context_and_project(
         context = refreshed_context;
     }
 
-    let (object_id, row_name) =
-        calendar_submit_target(&context, submit.attendance_type_code.as_deref());
+    let (object_id, row_name) = calendar_submit_target(&context, submit)?;
     let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
     let submit_result = replay_submit_with_fields(
         client,
@@ -1383,10 +1416,7 @@ pub(crate) async fn submit_day_with_context_and_project(
                         preview,
                     )
                 }));
-                let (object_id, row_name) = calendar_submit_target(
-                    &refreshed_context,
-                    submit.attendance_type_code.as_deref(),
-                );
+                let (object_id, row_name) = calendar_submit_target(&refreshed_context, submit)?;
                 let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
                 let preview = replay_submit_with_fields(
                     client,
@@ -1422,34 +1452,69 @@ fn extract_request_row_name(delete_row_name: &str) -> &str {
         .unwrap_or("row_0_0")
 }
 
+fn has_project_picker(
+    fields: &BTreeMap<String, String>,
+    employee_id: &str,
+    date: Date,
+    row_name: &str,
+) -> bool {
+    let prefix = day_field_prefix(employee_id, date);
+    let project_text_key = format!("{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00");
+    fields.contains_key(&project_text_key)
+}
+
 fn calendar_submit_target<'a>(
     context: &'a CalendarSubmitContext,
-    desired_type_code: Option<&str>,
-) -> (&'a str, &'a str) {
-    // Prefer an existing row matching the requested attendance type so updating
-    // a project on an already-present row targets that row's ObjectId and controls;
-    // otherwise fall back to the first populated row.
-    if let Some(desired) = desired_type_code {
-        if let Some(report) = context.reports.iter().find(|report| {
-            report.object_id != EMPTY_OBJECT_ID && report.symbol_code.as_deref() == Some(desired)
-        }) {
-            return (
-                report.object_id.as_str(),
-                extract_request_row_name(&report.row_name),
-            );
-        }
+    submit: &AttendanceSubmit,
+) -> Result<(&'a str, &'a str)> {
+    // Preserve the existing row selection unchanged when `--project` is absent.
+    if submit.project.is_none() {
+        let object_id = context
+            .reports
+            .iter()
+            .find(|report| report.object_id != EMPTY_OBJECT_ID)
+            .map(|report| report.object_id.as_str())
+            .unwrap_or(EMPTY_OBJECT_ID);
+        return Ok((object_id, "row_0_0"));
     }
-    context
+
+    // In project mode, require a uniquely verified row or a known empty slot.
+    let populated: Vec<&CalendarExistingReport> = context
         .reports
         .iter()
-        .find(|report| report.object_id != EMPTY_OBJECT_ID)
-        .map(|report| {
-            (
+        .filter(|report| report.object_id != EMPTY_OBJECT_ID)
+        .collect();
+
+    if populated.is_empty() {
+        return Ok((EMPTY_OBJECT_ID, "row_0_0"));
+    }
+
+    if populated.len() == 1 {
+        let report = populated[0];
+        return Ok((
+            report.object_id.as_str(),
+            extract_request_row_name(&report.row_name),
+        ));
+    }
+
+    if let Some(desired) = submit.attendance_type_code.as_deref() {
+        let matching: Vec<&&CalendarExistingReport> = populated
+            .iter()
+            .filter(|report| report.symbol_code.as_deref() == Some(desired))
+            .collect();
+        if matching.len() == 1 {
+            let report = *matching[0];
+            return Ok((
                 report.object_id.as_str(),
                 extract_request_row_name(&report.row_name),
-            )
-        })
-        .unwrap_or((EMPTY_OBJECT_ID, "row_0_0"))
+            ));
+        }
+    }
+
+    bail!(
+        "Multiple attendance rows exist for {}; cannot uniquely identify which row to update with --project.",
+        submit.date.strftime("%Y-%m-%d")
+    )
 }
 
 pub(crate) async fn load_calendar_submit_context(
@@ -1553,6 +1618,7 @@ pub(crate) async fn delete_calendar_report(
         employee_id: context.employee_id.clone(),
         payload_display,
         resolved_project: None,
+        resolved_project_id: None,
         executed: execute,
     };
 
@@ -1826,7 +1892,19 @@ async fn replay_submit_with_fields(
     }
 
     let mut resolved_project_name = None;
+    let mut resolved_project_id = None;
     if let Some(project_query) = &submit.project {
+        if !replay_fields.contains_key(&project_text_key) {
+            let page_label = match page {
+                SubmitPage::Calendar => "calendar",
+                SubmitPage::ErrorWizard => "error-wizard",
+            };
+            bail!(
+                "Hilan {page_label} form for {} does not expose a Project picker on {}; cannot apply --project.",
+                submit.date.strftime("%Y-%m-%d"),
+                row_name
+            );
+        }
         let resolved = match resolved_project {
             Some(project) => project.clone(),
             None => {
@@ -1835,6 +1913,7 @@ async fn replay_submit_with_fields(
             }
         };
         resolved_project_name = Some(resolved.name.clone());
+        resolved_project_id = Some(resolved.id.clone());
         overrides.push((project_text_key, resolved.name));
         overrides.push((project_value_key, resolved.id));
     }
@@ -1933,6 +2012,7 @@ async fn replay_submit_with_fields(
         employee_id,
         payload_display,
         resolved_project: resolved_project_name,
+        resolved_project_id,
         executed: execute,
     })
 }
@@ -2777,6 +2857,81 @@ mod tests {
             build_dirty_fields_json(&with_project, 27, "report-1", "row_0_1", false);
         assert!(json_with_project.contains("\"Project.ProjectForView\":true"));
         assert!(json_with_project.contains("\"RequestRowName\":\"row_0_1\""));
+    }
+
+    #[test]
+    fn calendar_submit_target_preserves_legacy_selection_without_project_and_requires_uniqueness_with_project(
+    ) {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let make_report = |id: &str, row: &str, sym: &str| CalendarExistingReport {
+            object_id: id.to_string(),
+            employee_id: 27,
+            row_name: format!("ctl00$mp$RG_Days_460627_2026_04$sysCol_EmployeeReports_{row}"),
+            symbol_code: Some(sym.to_string()),
+            symbol_name: Some("type".to_string()),
+            is_absence: false,
+            report_date_iso_utc: "2026-04-09T21:00:00.000Z".to_string(),
+        };
+        let multi_same_type = CalendarSubmitContext {
+            url: "https://example/cal".to_string(),
+            date,
+            employee_id: "460627".to_string(),
+            fields: BTreeMap::new(),
+            reports: vec![
+                make_report("obj-1", "row_0_0", "120"),
+                make_report("obj-2", "row_0_1", "120"),
+            ],
+        };
+
+        let mut submit = AttendanceSubmit {
+            date,
+            attendance_type_code: Some("120".to_string()),
+            entry_time: Some("09:00".to_string()),
+            exit_time: Some("18:00".to_string()),
+            comment: None,
+            project: None,
+            clear_entry: false,
+            clear_exit: false,
+            clear_comment: false,
+            default_work_day: false,
+        };
+
+        // Without --project: preserves existing first-populated-row behavior
+        assert_eq!(
+            calendar_submit_target(&multi_same_type, &submit).unwrap(),
+            ("obj-1", "row_0_0")
+        );
+
+        // With --project and multiple same-type rows: rejects as ambiguous
+        submit.project = Some("1001".to_string());
+        assert!(calendar_submit_target(&multi_same_type, &submit).is_err());
+
+        // With --project and one uniquely matching row among multiple: targets that row
+        let unique_match = CalendarSubmitContext {
+            reports: vec![
+                make_report("obj-1", "row_0_0", "0"),
+                make_report("obj-2", "row_0_1", "120"),
+            ],
+            ..multi_same_type.clone()
+        };
+        assert_eq!(
+            calendar_submit_target(&unique_match, &submit).unwrap(),
+            ("obj-2", "row_0_1")
+        );
+
+        // With --project and no attendance_type_code on multiple rows: rejects
+        submit.attendance_type_code = None;
+        assert!(calendar_submit_target(&unique_match, &submit).is_err());
+
+        // With --project and empty day: targets known empty slot
+        let empty = CalendarSubmitContext {
+            reports: Vec::new(),
+            ..multi_same_type
+        };
+        assert_eq!(
+            calendar_submit_target(&empty, &submit).unwrap(),
+            (EMPTY_OBJECT_ID, "row_0_0")
+        );
     }
 
     #[test]

@@ -185,6 +185,7 @@ impl From<attendance::SubmitPreview> for WritePreview {
                 "employee_id": value.employee_id,
                 "payload_display": value.payload_display,
                 "project": value.resolved_project,
+                "project_id": value.resolved_project_id,
             })),
         }
     }

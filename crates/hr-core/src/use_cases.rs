@@ -214,16 +214,90 @@ pub async fn fill_range<P: AttendanceProvider>(
         ));
     }
 
-    let mut previews = Vec::new();
-    for current in from.series(1.day()).take_while(|date| *date <= to) {
-        if options.include_weekends || !crate::is_weekend(current) {
-            let change = fill_change(
-                current,
+    let dates: Vec<Date> = from
+        .series(1.day())
+        .take_while(|date| *date <= to)
+        .filter(|current| options.include_weekends || !crate::is_weekend(*current))
+        .collect();
+
+    // When executing a range with `--project`, preflight every candidate day
+    // with DryRun and pin a single canonical project ID before writing any day.
+    let effective_project = if matches!(options.mode, WriteMode::Execute)
+        && options.project.is_some()
+    {
+        let mut pinned_id: Option<String> = None;
+        for current in &dates {
+            let query = pinned_id.clone().or_else(|| options.project.clone());
+            let preflight_change = fill_change(
+                *current,
                 options.attendance_type_code.clone(),
                 options.hours.clone(),
-                options.project.clone(),
+                query,
             );
-            previews.push(provider.submit_day(&change, options.mode).await?);
+            let preview = provider
+                .submit_day(&preflight_change, WriteMode::DryRun)
+                .await?;
+            if let Some(resolved_id) = preview.debug_field("project_id") {
+                match &pinned_id {
+                    None => pinned_id = Some(resolved_id.to_string()),
+                    Some(existing) if existing != resolved_id => {
+                        return Err(ProviderError::new(
+                                "ambiguous_range_project",
+                                format!(
+                                    "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                                    resolved_id,
+                                    current.strftime("%Y-%m-%d"),
+                                    existing,
+                                ),
+                            ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        pinned_id.or_else(|| options.project.clone())
+    } else {
+        options.project.clone()
+    };
+
+    let mut previews = Vec::new();
+    let mut committed_days = Vec::new();
+    for current in dates {
+        let change = fill_change(
+            current,
+            options.attendance_type_code.clone(),
+            options.hours.clone(),
+            effective_project.clone(),
+        );
+        match provider.submit_day(&change, options.mode).await {
+            Ok(preview) => {
+                if matches!(options.mode, WriteMode::Execute) {
+                    committed_days.push(current.strftime("%Y-%m-%d").to_string());
+                }
+                previews.push(preview);
+            }
+            Err(err)
+                if matches!(options.mode, WriteMode::Execute) && !committed_days.is_empty() =>
+            {
+                let failed_date = current.strftime("%Y-%m-%d").to_string();
+                return Err(ProviderError::new(
+                    err.code.clone(),
+                    format!(
+                        "{} (already committed {} day(s): {}; failed on {})",
+                        err.message,
+                        committed_days.len(),
+                        committed_days.join(", "),
+                        failed_date
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "completed_days": committed_days,
+                    "failed_date": failed_date,
+                    "source_code": err.code,
+                    "source_message": err.message,
+                })));
+            }
+            Err(err) => return Err(err),
         }
     }
 
