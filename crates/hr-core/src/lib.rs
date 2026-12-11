@@ -94,6 +94,7 @@ pub struct AttendanceChange {
     pub exit_time: Option<String>,
     pub comment: Option<String>,
     pub project: Option<String>,
+    pub project_exact_id: bool,
     pub clear_entry: bool,
     pub clear_exit: bool,
     pub clear_comment: bool,
