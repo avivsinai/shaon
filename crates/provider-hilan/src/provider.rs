@@ -267,7 +267,7 @@ impl HilanProvider {
             return Self::map_error(default_code, err);
         }
 
-        let message = err.to_string();
+        let message = format!("{err:#}");
         let code = if message.contains("outcome unknown") {
             match default_code {
                 "attendance_submit_failed" => "attendance_submit_outcome_unknown",
@@ -324,6 +324,7 @@ impl HilanProvider {
                 "employee_id": final_step.employee_id,
                 "payload_display": payload_display,
                 "project": final_step.resolved_project,
+                "project_id": final_step.resolved_project_id,
                 "steps": steps.iter().map(|(label, preview)| serde_json::json!({
                     "label": label,
                     "url": preview.url,
@@ -946,6 +947,7 @@ mod tests {
             employee_id: "27".to_string(),
             payload_display: "k=v".to_string(),
             resolved_project: None,
+            resolved_project_id: None,
             executed: true,
         };
 
