@@ -3266,4 +3266,253 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_resolves_and_posts_project_fields() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, false, employee_short_id),
+            )]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let preview = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("alpha".to_string()),
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect("submit day with project");
+
+        assert!(preview.executed);
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].path,
+            "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects"
+        );
+        let project_req: serde_json::Value =
+            serde_json::from_str(&requests[2].body).expect("parse GetProjects request");
+        assert_eq!(project_req["prefixText"], "alpha");
+        assert_eq!(project_req["opName"], "");
+        assert_eq!(project_req["parameters"], "1,2026-4-10,460627");
+
+        let save_body = parse_form_body(&requests[4].body);
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00")
+                .map(String::as_str),
+            Some("1001 - alpha")
+        );
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value")
+                .map(String::as_str),
+            Some("1001")
+        );
+        let dirty_json = save_body
+            .get("ctl00_mp_RG_Days_460627_2026_04_reportsGrid_data")
+            .expect("reportsGrid_data dirty fields");
+        let dirty_rows: serde_json::Value =
+            serde_json::from_str(dirty_json).expect("parse dirty fields json");
+        assert_eq!(
+            dirty_rows[0]["DirtyFields"]["Project.ProjectForView"],
+            serde_json::json!(true)
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_invalid_project_fails_before_deleting_conflicting_absence() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-invalid-project-no-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Only 3 responses are queued: GET calendar, RefreshSelectedDays (with
+        // a conflicting absence row), and GetProjects returning empty. If the
+        // code tried to delete the conflicting absence before resolving the
+        // project, a 4th request would be sent before failing.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, employee_short_id),
+            )]),
+            http_response(r#"{"d":[]}"#, "application/json"),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("missing-project".to_string()),
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("invalid project must fail before deleting conflicting absence");
+
+        assert!(err.message.contains("No project found"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].path,
+            "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn error_wizard_then_calendar_fix_with_project_resolves_once_and_does_not_skip_save() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("fix-wfh-project-single-lookup");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Note: GetProjects is only queued ONCE (request 1) before step 1.
+        // The calendar selection response has a conflicting absence row that
+        // gets deleted, leaving a matching WFH row — yet because a project was
+        // requested, the calendar save is NOT skipped and still posts the
+        // project fields without calling GetProjects a second time.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            // 0: bootstrap for up-front project lookup
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            // 1: GetProjects (only lookup for the entire multi-step fix)
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            // 2: GET error wizard form
+            http_response(
+                &error_wizard_form_html(employee_id),
+                "text/html; charset=utf-8",
+            ),
+            // 3: POST error wizard clear
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            // 4: GET calendar form
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            // 5: POST RefreshSelectedDays (returns conflicting absence row)
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, employee_short_id),
+            )]),
+            // 6: POST delete conflicting absence
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, false, employee_short_id),
+            )]),
+            // 7: POST calendar save with project
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let mut change = change_to_work_from_home(date);
+        change.project = Some("1001".to_string());
+        let preview = provider
+            .fix_day(&missing_report_target(date), &change, WriteMode::Execute)
+            .await
+            .expect("multi-step fix with project");
+
+        assert!(preview.executed);
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        let project_lookups = requests
+            .iter()
+            .filter(|r| r.path == "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects")
+            .count();
+        assert_eq!(
+            project_lookups, 1,
+            "GetProjects must be called exactly once"
+        );
+
+        let save_body = parse_form_body(&requests[7].body);
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00")
+                .map(String::as_str),
+            Some("1001 - alpha")
+        );
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value")
+                .map(String::as_str),
+            Some("1001")
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

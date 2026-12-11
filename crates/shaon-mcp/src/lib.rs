@@ -1289,6 +1289,15 @@ mod tests {
     }
 
     #[test]
+    fn clock_in_and_clock_out_schemas_separate_project_field() {
+        let clock_in = serde_json::to_value(schemars::schema_for!(ClockInParam)).unwrap();
+        let clock_out = serde_json::to_value(schemars::schema_for!(ClockOutParam)).unwrap();
+
+        assert!(clock_in["properties"].get("project").is_some());
+        assert!(clock_out["properties"].get("project").is_none());
+    }
+
+    #[test]
     fn build_overview_response_uses_structured_missing_days_and_actions() {
         let date = Date::new(2026, 4, 10).unwrap();
         let overview = sample_overview(vec![FixTarget {
