@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Interactive 2-step verification (SMS / Authenticator OTP, including SMS resend) and trusted-browser (`saveBrowser`) cookie persistence in `shaon auth`, with `--no-save-browser` opt-out and structured `two_factor_required` errors for non-interactive CLI `--json` and MCP callers.
+
 ## [0.12.1] - 2026-12-06
 ### Changed
 - Minimum supported Rust version is now 1.85, required by jiff 1.0.

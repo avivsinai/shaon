@@ -16,7 +16,7 @@ Inspect `shaon --help` or the relevant subcommand help for exact flags.
 - Daily or monthly attendance details: use `shaon attendance` read commands.
 - Corrections: preview the relevant `attendance report` or `attendance resolve` command first.
 - Payslips, the annual Form 106 tax statement, and salary: use `shaon payroll` commands.
-- Authentication or account setup: use `shaon auth` commands.
+- Authentication or account setup: use `shaon auth` commands. If a command or MCP tool returns `two_factor_required`, instruct the user to run `shaon auth` in an interactive terminal to enter their SMS or Authenticator code (pass `--no-save-browser` to opt out of remembering the device).
 
 Prefer structured output when another tool will consume the result. Do not
 request credentials or a browser login for a read until the command reports

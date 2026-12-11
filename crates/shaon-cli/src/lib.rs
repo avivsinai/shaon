@@ -10,18 +10,18 @@ use jiff::{civil::Date, ZonedDateTime};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
 use hr_core::use_cases;
 use provider_hilan::{attendance, client, ontology, Config, HilanProvider};
 
 use attendance::is_time_pattern;
-use client::HilanClient;
+use client::{
+    HilanClient, LoginOutcome, TwoFactorRequiredError, VerificationChallenge, VerificationMethod,
+};
 
 // ---------------------------------------------------------------------------
 // Overview command response types
@@ -302,6 +302,10 @@ struct AuthArgs {
     /// Prompt for a new password even if stored credentials already exist
     #[arg(long)]
     force_prompt: bool,
+
+    /// Do not ask Hilan to remember this browser during 2-step verification
+    #[arg(long)]
+    no_save_browser: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -647,52 +651,112 @@ pub async fn run() -> Result<()> {
     let subdomain = config.subdomain.clone();
     let json = cli.json;
 
-    match cli.command {
-        Commands::Auth(args) => run_auth(config, json, args.force_prompt).await?,
+    let result = match cli.command {
+        Commands::Auth(args) => run_auth(config, json, args).await,
         Commands::Attendance { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_attendance_command(command, client, &subdomain, json).await?;
+            run_attendance_command(command, client, &subdomain, json).await
         }
         Commands::Payroll { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_payroll_command(command, client, json).await?;
+            run_payroll_command(command, client, json).await
         }
         Commands::Reports { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_reports_command(command, client, json).await?;
+            run_reports_command(command, client, json).await
         }
         Commands::Cache { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_cache_command(command, client, &subdomain, json).await?;
+            run_cache_command(command, client, &subdomain, json).await
         }
         Commands::Serve => unreachable!("handled above"),
         Commands::Completions { .. } => unreachable!("handled above"),
+    };
+
+    if let Err(err) = result {
+        if json {
+            if let Some(envelope) = two_factor_json_error(&err) {
+                let _ = print_json(&envelope);
+                std::process::exit(1);
+            }
+        }
+        return Err(err);
     }
 
     Ok(())
 }
 
-async fn run_auth(config: Config, json: bool, force_prompt: bool) -> Result<()> {
-    if force_prompt {
-        prompt_and_store_credentials(config).await?;
+fn two_factor_json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
+    if let Some(provider_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ProviderError>())
+        .filter(|e| e.code == "two_factor_required")
+    {
+        return Some(serde_json::json!({
+            "error": {
+                "code": provider_err.code,
+                "message": provider_err.message,
+                "retryable": provider_err.retryable,
+                "details": provider_err.details,
+            }
+        }));
+    }
+    if let Some(two_factor) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TwoFactorRequiredError>())
+    {
+        let mapped = HilanProvider::map_error(
+            "two_factor_required",
+            anyhow::Error::new(two_factor.clone()),
+        );
+        return Some(serde_json::json!({
+            "error": {
+                "code": mapped.code,
+                "message": mapped.message,
+                "retryable": mapped.retryable,
+                "details": mapped.details,
+            }
+        }));
+    }
+    None
+}
+
+async fn run_auth(config: Config, json: bool, args: AuthArgs) -> Result<()> {
+    let save_browser = !args.no_save_browser;
+
+    if args.force_prompt {
+        prompt_and_store_credentials(config, json, save_browser).await?;
     } else {
         match config.get_password() {
-            Ok(_) => {
+            Ok(secret) => {
                 eprintln!("Password already available. Testing login...");
                 let mut client = provider_hilan::build_provider(config.clone())?.into_inner();
-                if let Err(err) = client.login().await {
-                    if should_prompt_for_fresh_password(&err) {
+                match client
+                    .begin_login_with_password(secret.expose_secret())
+                    .await
+                {
+                    Ok(LoginOutcome::Authenticated) => {}
+                    Ok(LoginOutcome::VerificationRequired(challenge)) => {
+                        complete_interactive_verification(
+                            &mut client,
+                            secret.expose_secret(),
+                            challenge,
+                            save_browser,
+                            json,
+                        )
+                        .await?;
+                    }
+                    Err(err) if should_prompt_for_fresh_password(&err) => {
                         eprintln!(
                             "Stored credentials failed verification. Prompting for a new password..."
                         );
-                        prompt_and_store_credentials(config).await?;
-                    } else {
-                        return Err(err);
+                        prompt_and_store_credentials(config, json, save_browser).await?;
                     }
+                    Err(err) => return Err(err),
                 }
             }
             Err(_) => {
-                prompt_and_store_credentials(config).await?;
+                prompt_and_store_credentials(config, json, save_browser).await?;
             }
         }
     }
@@ -708,13 +772,173 @@ fn should_prompt_for_fresh_password(err: &anyhow::Error) -> bool {
     message.contains("login failed") || message.contains("password change required")
 }
 
-async fn prompt_and_store_credentials(config: Config) -> Result<Config> {
+async fn prompt_and_store_credentials(
+    config: Config,
+    json: bool,
+    save_browser: bool,
+) -> Result<Config> {
+    if json || !std::io::stdin().is_terminal() {
+        bail!(
+            "Credentials are required. Run `shaon auth` in an interactive terminal to authenticate."
+        );
+    }
     let password = rpassword::prompt_password("Enter your Hilan password (input is hidden): ")
         .context("read password from terminal")?;
     let pending = config.prepare_stored_credentials(password);
     let mut client = provider_hilan::build_provider(config.clone())?.into_inner();
-    client.login_with_password(pending.password()).await?;
-    pending.commit()
+    match client.begin_login_with_password(pending.password()).await? {
+        LoginOutcome::Authenticated => {}
+        LoginOutcome::VerificationRequired(challenge) => {
+            complete_interactive_verification(
+                &mut client,
+                pending.password(),
+                challenge,
+                save_browser,
+                json,
+            )
+            .await?;
+        }
+    }
+    let committed = pending.commit()?;
+    // Persist cookies after committing credentials so the newly generated
+    // local master key is available in the keychain to encrypt both session
+    // cookies and any trusted-browser cookie set during 2-step verification.
+    client.save_cookies();
+    Ok(committed)
+}
+
+async fn complete_interactive_verification(
+    client: &mut HilanClient,
+    password: &str,
+    mut challenge: VerificationChallenge,
+    save_browser: bool,
+    json: bool,
+) -> Result<()> {
+    if json || !std::io::stdin().is_terminal() {
+        return Err(TwoFactorRequiredError { challenge }.into());
+    }
+
+    print_verification_banner(&challenge, save_browser);
+
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempts = 0usize;
+    let stdin = std::io::stdin();
+    let mut input = String::new();
+
+    loop {
+        let prompt = match challenge.method {
+            VerificationMethod::Sms => "Enter SMS verification code (or type 'resend'): ",
+            VerificationMethod::Authenticator => "Enter authenticator verification code: ",
+            VerificationMethod::None | VerificationMethod::Unknown(_) => {
+                "Enter verification code: "
+            }
+        };
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+
+        input.clear();
+        let bytes = stdin
+            .read_line(&mut input)
+            .context("read verification code from terminal")?;
+        if bytes == 0 {
+            bail!("Verification cancelled.");
+        }
+
+        let code = input.trim();
+        if code.is_empty() {
+            eprintln!("Please enter the verification code.");
+            continue;
+        }
+
+        if challenge.method == VerificationMethod::Sms && code.eq_ignore_ascii_case("resend") {
+            match client.resend_verification_sms().await {
+                Ok(()) => eprintln!("Requested a new verification SMS."),
+                Err(err) => eprintln!(
+                    "Could not resend SMS ({err}). You can still enter your existing code."
+                ),
+            }
+            continue;
+        }
+
+        attempts += 1;
+        let should_save = save_browser && challenge.save_browser_offered;
+        match client
+            .complete_verification_with_password(password, code, challenge.method, should_save)
+            .await?
+        {
+            LoginOutcome::Authenticated => {
+                eprintln!("Verification succeeded.");
+                return Ok(());
+            }
+            LoginOutcome::VerificationRequired(next) => {
+                let reason = next.message.clone().unwrap_or_else(|| match next.code {
+                    Some(22) => "Invalid verification code.".to_string(),
+                    Some(23) => "Verification code expired.".to_string(),
+                    _ => "Verification code was not accepted.".to_string(),
+                });
+                eprintln!("{reason}");
+                challenge = merge_verification_challenge(&challenge, next);
+                if attempts >= MAX_ATTEMPTS {
+                    bail!("Too many verification attempts. Re-run `shaon auth` to try again.");
+                }
+            }
+        }
+    }
+}
+
+fn print_verification_banner(challenge: &VerificationChallenge, save_browser: bool) {
+    if let Some(sent_text) = &challenge.sent_text {
+        match &challenge.cell_phone {
+            Some(phone) if !sent_text.contains(phone) => {
+                eprintln!("{sent_text} {phone}");
+            }
+            _ => eprintln!("{sent_text}"),
+        }
+    } else {
+        match (challenge.method, &challenge.cell_phone) {
+            (VerificationMethod::Sms, Some(phone)) => {
+                eprintln!("Two-step verification required. A code was sent via SMS to {phone}.");
+            }
+            (VerificationMethod::Sms, None) => {
+                eprintln!("Two-step verification required. A code was sent via SMS.");
+            }
+            (VerificationMethod::Authenticator, _) => {
+                eprintln!(
+                    "Two-step verification required. Enter the code from your authenticator app."
+                );
+            }
+            _ => {
+                eprintln!("Two-step verification required.");
+            }
+        }
+    }
+
+    if save_browser && challenge.save_browser_offered {
+        eprintln!(
+            "This device will be remembered for future logins (pass --no-save-browser to opt out)."
+        );
+    }
+}
+
+fn merge_verification_challenge(
+    previous: &VerificationChallenge,
+    next: VerificationChallenge,
+) -> VerificationChallenge {
+    VerificationChallenge {
+        method: if next.method == VerificationMethod::None {
+            previous.method
+        } else {
+            next.method
+        },
+        code: next.code,
+        message: next.message,
+        sent_text: next.sent_text.or_else(|| previous.sent_text.clone()),
+        cell_phone: next.cell_phone.or_else(|| previous.cell_phone.clone()),
+        save_browser_offered: next.save_browser_offered || previous.save_browser_offered,
+        save_browser_text: next
+            .save_browser_text
+            .or_else(|| previous.save_browser_text.clone()),
+    }
 }
 
 async fn run_attendance_command(
@@ -1725,6 +1949,9 @@ fn attendance_source_label(source: hr_core::AttendanceSource) -> &'static str {
 }
 
 fn provider_error(err: ProviderError) -> anyhow::Error {
+    if err.code == "two_factor_required" {
+        return anyhow::Error::new(err);
+    }
     if err.code == "attendance_fix_partial_commit" {
         if let Some(details) = err.details.as_ref() {
             if let Some(rendered) = render_partial_commit_message(&err.message, details) {
@@ -1906,10 +2133,17 @@ mod tests {
 
     #[test]
     fn auth_force_prompt_flag_parses() {
-        let cli = Cli::try_parse_from(["shaon", "auth", "--force-prompt"]).expect("parse auth");
+        let cli = Cli::try_parse_from(["shaon", "auth", "--force-prompt", "--no-save-browser"])
+            .expect("parse auth");
 
         match cli.command {
-            Commands::Auth(AuthArgs { force_prompt }) => assert!(force_prompt),
+            Commands::Auth(AuthArgs {
+                force_prompt,
+                no_save_browser,
+            }) => {
+                assert!(force_prompt);
+                assert!(no_save_browser);
+            }
             other => panic!("unexpected command shape: {other:?}"),
         }
     }
@@ -1923,6 +2157,64 @@ mod tests {
         assert!(should_prompt_for_fresh_password(&stale));
         assert!(should_prompt_for_fresh_password(&changed));
         assert!(!should_prompt_for_fresh_password(&captcha));
+    }
+
+    #[test]
+    fn two_factor_json_error_serializes_from_both_provider_and_client_errors() {
+        let challenge = VerificationChallenge {
+            method: VerificationMethod::Sms,
+            code: Some(21),
+            message: None,
+            sent_text: None,
+            cell_phone: Some("***1234".to_string()),
+            save_browser_offered: true,
+            save_browser_text: None,
+        };
+        let direct_err: anyhow::Error = TwoFactorRequiredError { challenge }.into();
+        let direct_json = two_factor_json_error(&direct_err).expect("should serialize");
+        assert_eq!(direct_json["error"]["code"], "two_factor_required");
+        assert_eq!(
+            direct_json["error"]["details"]["verification_method"],
+            "sms"
+        );
+
+        let mapped = HilanProvider::map_error("attendance_calendar_failed", direct_err);
+        let wrapped = provider_error(mapped);
+        let wrapped_json = two_factor_json_error(&wrapped).expect("should preserve ProviderError");
+        assert_eq!(wrapped_json["error"]["code"], "two_factor_required");
+    }
+
+    #[test]
+    fn merge_verification_challenge_preserves_initial_method_and_save_browser() {
+        let initial = VerificationChallenge {
+            method: VerificationMethod::Sms,
+            code: Some(21),
+            message: None,
+            sent_text: Some("Code sent".to_string()),
+            cell_phone: Some("***1234".to_string()),
+            save_browser_offered: true,
+            save_browser_text: Some("Remember this browser".to_string()),
+        };
+        let retry = VerificationChallenge {
+            method: VerificationMethod::None,
+            code: Some(22),
+            message: Some("Invalid code".to_string()),
+            sent_text: None,
+            cell_phone: None,
+            save_browser_offered: false,
+            save_browser_text: None,
+        };
+
+        let merged = merge_verification_challenge(&initial, retry);
+        assert_eq!(merged.method, VerificationMethod::Sms);
+        assert_eq!(merged.code, Some(22));
+        assert_eq!(merged.message.as_deref(), Some("Invalid code"));
+        assert_eq!(merged.cell_phone.as_deref(), Some("***1234"));
+        assert!(merged.save_browser_offered);
+        assert_eq!(
+            merged.save_browser_text.as_deref(),
+            Some("Remember this browser")
+        );
     }
 
     #[test]

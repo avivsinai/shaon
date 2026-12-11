@@ -331,6 +331,7 @@ pub async fn auto_fill<P: AttendanceProvider>(
         let (status, error) = if matches!(options.mode, WriteMode::Execute) {
             match provider.submit_day(change, WriteMode::Execute).await {
                 Ok(_) => ("success".to_string(), None),
+                Err(err) if err.code == "two_factor_required" => return Err(err),
                 Err(err) => ("failed".to_string(), Some(err.to_string())),
             }
         } else {

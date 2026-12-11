@@ -27,11 +27,48 @@ Content-Type: application/x-www-form-urlencoded
 
 username={username}&password={password}&orgId={orgId}
 ```
-Response JSON: `{ IsFail, IsShowCaptcha, Code, ErrorMessage }`
+Response JSON:
+```json
+{
+  "IsFail": false,
+  "IsShowCaptcha": false,
+  "Code": 0,
+  "ErrorMessage": null,
+  "IsShowVerification": false,
+  "IsShowSmsLogin": false,
+  "VerificationMethod": 0,
+  "VerificationCodeSentText": null,
+  "CellPhone": null,
+  "SaveBrowserText": null,
+  "IsShowVerificationCode": false
+}
+```
 - `IsShowCaptcha: true` → CAPTCHA required (solve in browser)
-- `Code: 18` → temp lockout
 - `Code: 6` → password change required
+- `Code: 18` → temp lockout
+- `Code: 20` (`SMS_CODE_NOT_PROVIDED`), `21` (`VERIFICATION_CODE_SENT`), `22` (`VERIFICATION_CODE_INVALID`), `23` (`VERIFICATION_CODE_EXPIRED`), or `IsShowVerification: true` → 2-step verification required
+- `Code: 24` (`VERIFICATION_CODE_MAX_ATTEMPTS`) / `25` (`VERIFICATION_CODE_MAX_ATTEMPTS_EXCEEDED`) → max verification attempts exceeded
+- `Code: 26` (`VERIFICATION_CODE_SEND_ERROR`) → failed to send verification code
+- `VerificationMethod`: `0` = None, `1` = SMS, `2` = Authenticator
+- `IsShowVerificationCode: true` → "Remember this browser" (`saveBrowser`) checkbox is offered
 - Sets session cookies for all subsequent requests
+
+### 2-Step Verification (Step 2)
+When step 1 returns a verification challenge, submit the same `LoginRequest` endpoint on the same cookie jar with the user-entered code:
+```
+POST https://{subdomain}.hilan.co.il/HilanCenter/Public/api/LoginApi/LoginRequest
+Content-Type: application/x-www-form-urlencoded
+
+username={username}&password={password}&orgId={orgId}&verificationCode={code}&saveBrowser=true&verificationMethod={1|2}
+```
+- `saveBrowser=true` (when offered) sets a long-lived trusted-browser cookie that shaon persists in its encrypted cookie store and retains across session re-authentications.
+- To request a fresh SMS code on the same login session:
+```
+POST https://{subdomain}.hilan.co.il/HilanCenter/Public/api/LoginApi/ResendSms
+Content-Type: application/json
+
+{}
+```
 
 ## Two Protocol Layers
 

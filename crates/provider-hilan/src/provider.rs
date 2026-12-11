@@ -218,11 +218,36 @@ impl HilanProvider {
         preview
     }
 
-    fn provider_error(code: &'static str, err: anyhow::Error) -> ProviderError {
+    /// Map a provider-layer `anyhow::Error` into a structured [`ProviderError`],
+    /// preserving well-known error codes such as `two_factor_required`.
+    pub fn map_error(code: &'static str, err: anyhow::Error) -> ProviderError {
+        if let Some(two_factor) = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::client::TwoFactorRequiredError>())
+        {
+            return ProviderError::new("two_factor_required", two_factor.to_string()).with_details(
+                serde_json::json!({
+                    "verification_method": two_factor.challenge.method,
+                    "save_browser_offered": two_factor.challenge.save_browser_offered,
+                    "action": "Run `shaon auth` in an interactive terminal to complete verification.",
+                }),
+            );
+        }
         ProviderError::new(code, err.to_string())
     }
 
+    fn provider_error(code: &'static str, err: anyhow::Error) -> ProviderError {
+        Self::map_error(code, err)
+    }
+
     fn attendance_write_error(default_code: &'static str, err: anyhow::Error) -> ProviderError {
+        if err
+            .chain()
+            .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
+        {
+            return Self::map_error(default_code, err);
+        }
+
         let message = err.to_string();
         let code = if message.contains("outcome unknown") {
             match default_code {
