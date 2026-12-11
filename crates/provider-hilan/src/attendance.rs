@@ -1823,7 +1823,7 @@ pub(crate) async fn delete_conflicting_absence_reports(
             // script/hidden fields (no updated grid or row controls). Reload
             // the fresh selected-day form so subsequent validation and replay
             // see the real post-delete fields and rows.
-            match load_calendar_submit_context(client, context.date).await {
+            let reloaded = match load_calendar_submit_context(client, context.date).await {
                 Ok(reloaded) => reloaded,
                 Err(err) => {
                     return Err(PartialDeleteError {
@@ -1833,8 +1833,38 @@ pub(crate) async fn delete_conflicting_absence_reports(
                     }
                     .into());
                 }
+            };
+            if reloaded
+                .reports
+                .iter()
+                .any(|existing| existing.object_id == deleted_object_id)
+            {
+                return Err(PartialDeleteError {
+                    date: context.date,
+                    committed: previews,
+                    source: anyhow!(
+                        "delete outcome unknown: reloaded server grid still shows deleted row '{deleted_object_id}'"
+                    ),
+                }
+                .into());
             }
+            reloaded
         } else {
+            if execute
+                && refreshed_context
+                    .reports
+                    .iter()
+                    .any(|existing| existing.object_id == deleted_object_id)
+            {
+                return Err(PartialDeleteError {
+                    date: context.date,
+                    committed: previews,
+                    source: anyhow!(
+                        "delete outcome unknown: refreshed server grid still shows deleted row '{deleted_object_id}'"
+                    ),
+                }
+                .into());
+            }
             merge_deleted_report_context(
                 previous_context,
                 refreshed_context,

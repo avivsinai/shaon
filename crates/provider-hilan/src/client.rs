@@ -4186,4 +4186,79 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_stops_when_delete_response_still_shows_deleted_object() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-unchanged-grid-after-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let unchanged_grid = with_project_picker(
+            calendar_selection_html(employee_id, date, true, employee_short_id),
+            employee_id,
+            date,
+            "row_0_0",
+        );
+
+        // Accepted DELETE_ROW returns an unchanged verified grid still showing
+        // `conflict-vacation` -> must stop with partial receipt + outcome unknown,
+        // with exactly 1 delete attempt and NO follow-up delete or save.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unchanged_grid)]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unchanged_grid)]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("unchanged grid after accepted delete must stop with uncertain outcome");
+
+        assert_eq!(err.code, "attendance_submit_outcome_unknown");
+        assert!(
+            err.message
+                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
+            "error must carry partial delete receipt: {}",
+            err.message
+        );
+        assert!(err.message.contains("conflict-vacation"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "must execute exactly 1 delete attempt and no follow-up delete or save"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }
