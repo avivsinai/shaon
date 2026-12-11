@@ -56,6 +56,7 @@ const FIELD_MANUAL_TOTAL: &str = "ManualTotal_EmployeeReports";
 const FIELD_COMMENT: &str = "Comment_EmployeeReports";
 const FIELD_SYMBOL: &str = "Symbol.SymbolId_EmployeeReports";
 const FIELD_COMPLETION: &str = "CompletionToStandard_EmployeeReports";
+const FIELD_PROJECT: &str = "Project.ProjectForView_EmployeeReports";
 const CONFLICTING_REPORT_MESSAGE_FRAGMENT: &str = "קיים דיווח";
 const CALENDAR_BROWSER_FIELDS: &[&str] = &[
     "DisableTimeout",
@@ -234,6 +235,7 @@ pub struct AttendanceSubmit {
     pub entry_time: Option<String>,
     pub exit_time: Option<String>,
     pub comment: Option<String>,
+    pub project: Option<String>,
     pub clear_entry: bool,
     pub clear_exit: bool,
     pub clear_comment: bool,
@@ -247,6 +249,8 @@ pub struct SubmitPreview {
     pub button_value: String,
     pub employee_id: String,
     pub payload_display: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_project: Option<String>,
     pub executed: bool,
 }
 
@@ -1284,8 +1288,30 @@ pub(crate) async fn submit_day_with_context(
     client: &mut HilanClient,
     submit: &AttendanceSubmit,
     execute: bool,
+    context: CalendarSubmitContext,
+) -> Result<SubmitPreview> {
+    submit_day_with_context_and_project(client, submit, None, execute, context).await
+}
+
+pub(crate) async fn submit_day_with_context_and_project(
+    client: &mut HilanClient,
+    submit: &AttendanceSubmit,
+    pre_resolved_project: Option<&crate::api::ProjectItem>,
+    execute: bool,
     mut context: CalendarSubmitContext,
 ) -> Result<SubmitPreview> {
+    // Resolve any requested project BEFORE deleting conflicting absence rows
+    // so a bad project code or lookup error never leaves an absence deleted
+    // without submitting the replacement.
+    let owned_project = match (pre_resolved_project, &submit.project) {
+        (Some(_), _) => None,
+        (None, Some(query)) => Some(
+            crate::api::resolve_project(client, submit.date, &context.employee_id, query).await?,
+        ),
+        (None, None) => None,
+    };
+    let resolved_project = pre_resolved_project.or(owned_project.as_ref());
+
     let mut steps = Vec::new();
     let mut deleted_conflict = false;
 
@@ -1302,12 +1328,16 @@ pub(crate) async fn submit_day_with_context(
         context = refreshed_context;
     }
 
-    let object_id = calendar_submit_object_id(&context).to_string();
+    let (object_id, row_name) =
+        calendar_submit_target(&context, submit.attendance_type_code.as_deref());
+    let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
     let submit_result = replay_submit_with_fields(
         client,
         &context.url,
         submit,
+        resolved_project,
         &object_id,
+        &row_name,
         "שמירה",
         execute,
         context.fields.clone(),
@@ -1353,12 +1383,18 @@ pub(crate) async fn submit_day_with_context(
                         preview,
                     )
                 }));
-                let object_id = calendar_submit_object_id(&refreshed_context).to_string();
+                let (object_id, row_name) = calendar_submit_target(
+                    &refreshed_context,
+                    submit.attendance_type_code.as_deref(),
+                );
+                let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
                 let preview = replay_submit_with_fields(
                     client,
                     &refreshed_context.url,
                     submit,
+                    resolved_project,
                     &object_id,
+                    &row_name,
                     "שמירה",
                     execute,
                     refreshed_context.fields,
@@ -1378,14 +1414,42 @@ pub(crate) async fn submit_day_with_context(
     }
 }
 
-fn calendar_submit_object_id(context: &CalendarSubmitContext) -> &str {
-    // Hilan submits against the first populated row ObjectId in the selected-day grid.
+fn extract_request_row_name(delete_row_name: &str) -> &str {
+    delete_row_name
+        .rsplit("EmployeeReports_")
+        .next()
+        .filter(|s| s.starts_with("row_"))
+        .unwrap_or("row_0_0")
+}
+
+fn calendar_submit_target<'a>(
+    context: &'a CalendarSubmitContext,
+    desired_type_code: Option<&str>,
+) -> (&'a str, &'a str) {
+    // Prefer an existing row matching the requested attendance type so updating
+    // a project on an already-present row targets that row's ObjectId and controls;
+    // otherwise fall back to the first populated row.
+    if let Some(desired) = desired_type_code {
+        if let Some(report) = context.reports.iter().find(|report| {
+            report.object_id != EMPTY_OBJECT_ID && report.symbol_code.as_deref() == Some(desired)
+        }) {
+            return (
+                report.object_id.as_str(),
+                extract_request_row_name(&report.row_name),
+            );
+        }
+    }
     context
         .reports
         .iter()
         .find(|report| report.object_id != EMPTY_OBJECT_ID)
-        .map(|report| report.object_id.as_str())
-        .unwrap_or(EMPTY_OBJECT_ID)
+        .map(|report| {
+            (
+                report.object_id.as_str(),
+                extract_request_row_name(&report.row_name),
+            )
+        })
+        .unwrap_or((EMPTY_OBJECT_ID, "row_0_0"))
 }
 
 pub(crate) async fn load_calendar_submit_context(
@@ -1488,6 +1552,7 @@ pub(crate) async fn delete_calendar_report(
         button_value: grid_event_target.clone(),
         employee_id: context.employee_id.clone(),
         payload_display,
+        resolved_project: None,
         executed: execute,
     };
 
@@ -1569,6 +1634,17 @@ pub async fn fix_error_day(
     error_type: &str,
     execute: bool,
 ) -> Result<SubmitPreview> {
+    fix_error_day_with_project(client, submit, None, report_id, error_type, execute).await
+}
+
+pub(crate) async fn fix_error_day_with_project(
+    client: &mut HilanClient,
+    submit: &AttendanceSubmit,
+    resolved_project: Option<&crate::api::ProjectItem>,
+    report_id: &str,
+    error_type: &str,
+    execute: bool,
+) -> Result<SubmitPreview> {
     let url = format!(
         "{}/Hilannetv2/EmployeeErrorHandling.aspx?date={}&reportId={}&errorType={}&HideStrip=1&HideEmployeeStrip=1",
         client.base_url,
@@ -1587,7 +1663,9 @@ pub async fn fix_error_day(
         client,
         &url,
         submit,
+        resolved_project,
         report_id,
+        "row_0_0",
         "שמור וסגור",
         execute,
         fields,
@@ -1673,7 +1751,9 @@ async fn replay_submit_with_fields(
     client: &mut HilanClient,
     url: &str,
     submit: &AttendanceSubmit,
+    resolved_project: Option<&crate::api::ProjectItem>,
     object_id: &str,
+    row_name: &str,
     button_value: &str,
     execute: bool,
     base_fields: BTreeMap<String, String>,
@@ -1692,12 +1772,14 @@ async fn replay_submit_with_fields(
 
     let prefix = day_field_prefix(&employee_id, submit.date);
     let row_field =
-        |fragment: &str| format!("{prefix}$cellOf_{fragment}_row_0_0${fragment}_row_0_0");
+        |fragment: &str| format!("{prefix}$cellOf_{fragment}_{row_name}${fragment}_{row_name}");
     let entry_key = row_field(FIELD_MANUAL_ENTRY);
     let exit_key = row_field(FIELD_MANUAL_EXIT);
     let comment_key = row_field(FIELD_COMMENT);
     let type_key = row_field(FIELD_SYMBOL);
     let completion_key = row_field(FIELD_COMPLETION);
+    let project_text_key = format!("{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00");
+    let project_value_key = format!("{project_text_key}$value");
     let button_name = format!("{prefix}$btnSave");
 
     let mut replay_fields = base_fields;
@@ -1743,6 +1825,20 @@ async fn replay_submit_with_fields(
         overrides.push((comment_key.clone(), String::new()));
     }
 
+    let mut resolved_project_name = None;
+    if let Some(project_query) = &submit.project {
+        let resolved = match resolved_project {
+            Some(project) => project.clone(),
+            None => {
+                crate::api::resolve_project(client, submit.date, &employee_id, project_query)
+                    .await?
+            }
+        };
+        resolved_project_name = Some(resolved.name.clone());
+        overrides.push((project_text_key, resolved.name));
+        overrides.push((project_value_key, resolved.id));
+    }
+
     if needs_completion_checkbox {
         overrides.push((completion_key.clone(), "on".to_string()));
     }
@@ -1773,6 +1869,7 @@ async fn replay_submit_with_fields(
         submit,
         short_employee_id,
         object_id,
+        row_name,
         include_completion_dirty,
     );
     let reports_grid_key = format!(
@@ -1835,6 +1932,7 @@ async fn replay_submit_with_fields(
         button_value: button_value.to_string(),
         employee_id,
         payload_display,
+        resolved_project: resolved_project_name,
         executed: execute,
     })
 }
@@ -1845,6 +1943,7 @@ fn build_dirty_fields_json(
     submit: &AttendanceSubmit,
     short_employee_id: u32,
     object_id: &str,
+    row_name: &str,
     completion_to_standard: bool,
 ) -> String {
     // The browser marks the full editable row dirty even when the values are blank.
@@ -1854,16 +1953,20 @@ fn build_dirty_fields_json(
         "\"Comment\":true",
         "\"Symbol.SymbolId\":true",
     ];
+    if submit.project.is_some() {
+        dirty.push("\"Project.ProjectForView\":true");
+    }
     if completion_to_standard {
         dirty.push("\"CompletionToStandard\":true");
     }
     format!(
-        "[{{\"DirtyFields\":{{{}}},\"EmployeeId\":{},\"IsRangeObject\":false,\"ReportDate\":\"{}-{}-{}\",\"RequestRowName\":\"row_0_0\",\"ReportTypeName\":\"RG\",\"ObjectId\":\"{}\"}}]",
+        "[{{\"DirtyFields\":{{{}}},\"EmployeeId\":{},\"IsRangeObject\":false,\"ReportDate\":\"{}-{}-{}\",\"RequestRowName\":\"{}\",\"ReportTypeName\":\"RG\",\"ObjectId\":\"{}\"}}]",
         dirty.join(","),
         short_employee_id,
         submit.date.year(),
         submit.date.month(),
         submit.date.day(),
+        row_name,
         object_id,
     )
 }
@@ -2628,13 +2731,14 @@ mod tests {
             entry_time: None,
             exit_time: None,
             comment: None,
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
             default_work_day: false,
         };
 
-        let json = build_dirty_fields_json(&submit, 27, EMPTY_OBJECT_ID, true);
+        let json = build_dirty_fields_json(&submit, 27, EMPTY_OBJECT_ID, "row_0_0", true);
 
         assert!(json.contains("\"ManualEntry\":true"));
         assert!(json.contains("\"ManualExit\":true"));
@@ -2654,16 +2758,25 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: Some("office".to_string()),
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
             default_work_day: false,
         };
 
-        let json = build_dirty_fields_json(&submit, 27, "report-1", false);
+        let json = build_dirty_fields_json(&submit, 27, "report-1", "row_0_0", false);
 
         assert!(json.contains("\"ObjectId\":\"report-1\""));
         assert!(!json.contains("\"CompletionToStandard\":true"));
+        assert!(!json.contains("\"Project.ProjectForView\":true"));
+
+        let mut with_project = submit;
+        with_project.project = Some("1001".to_string());
+        let json_with_project =
+            build_dirty_fields_json(&with_project, 27, "report-1", "row_0_1", false);
+        assert!(json_with_project.contains("\"Project.ProjectForView\":true"));
+        assert!(json_with_project.contains("\"RequestRowName\":\"row_0_1\""));
     }
 
     #[test]

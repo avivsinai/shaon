@@ -1112,13 +1112,21 @@ impl HilanClient {
         Ok(response.body)
     }
 
-    /// Call an ASMX JSON API endpoint.
+    /// Call an ASMX JSON API endpoint (`POST /Hilannetv2/Services/Public/WS/{service}.asmx/{method}`)
+    /// with an empty `{}` body. Retries on transient errors and re-authenticates on session expiry.
     ///
-    /// `POST /Hilannetv2/Services/Public/WS/{service}.asmx/{method}`
-    /// with `Content-Type: application/json` and body `{}`.
-    /// Retries on transient errors and re-authenticates on session expiry.
-    /// These are read-only JSON-RPC calls, safe to retry.
+    /// Use [`Self::asmx_call_with_body`] when the endpoint expects JSON parameters.
     pub async fn asmx_call(&mut self, service: &str, method: &str) -> Result<String> {
+        self.asmx_call_with_body(service, method, "{}").await
+    }
+
+    /// Invoke a read-only ASMX JSON-RPC endpoint with an explicit JSON request body.
+    pub async fn asmx_call_with_body(
+        &mut self,
+        service: &str,
+        method: &str,
+        body: &str,
+    ) -> Result<String> {
         let url = format!(
             "{}/Hilannetv2/Services/Public/WS/{}.asmx/{}",
             self.base_url, service, method
@@ -1129,7 +1137,7 @@ impl HilanClient {
             .send_with_retry(&format!("POST {url}"), true, |c| {
                 c.post(&url)
                     .header("Content-Type", "application/json")
-                    .body("{}")
+                    .body(body.to_string())
             })
             .await?;
         if !response.status.is_success() {
@@ -2134,6 +2142,7 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: Some("home".to_string()),
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -2790,6 +2799,7 @@ mod tests {
                     entry_time: Some("09:00".to_string()),
                     exit_time: Some("18:00".to_string()),
                     comment: None,
+                    project: None,
                     clear_entry: false,
                     clear_exit: false,
                     clear_comment: false,
@@ -2919,6 +2929,7 @@ mod tests {
                     entry_time: Some("09:00".to_string()),
                     exit_time: Some("18:00".to_string()),
                     comment: None,
+                    project: None,
                     clear_entry: false,
                     clear_exit: false,
                     clear_comment: false,

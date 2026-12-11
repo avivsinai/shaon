@@ -279,6 +279,98 @@ pub async fn get_error_tasks(client: &mut HilanClient) -> Result<Vec<ErrorTask>>
     parse_error_tasks(&text).context("parse JSON from HHomeTasksApiapi/GetData")
 }
 
+/// A project entry returned by Hilanet's `HUtilService.asmx/GetProjects` endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectItem {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "Name")]
+    pub name: String,
+}
+
+/// Search available projects for an employee on a given report date.
+///
+/// Calls `HUtilService.asmx/GetProjects`.
+pub async fn search_projects(
+    client: &mut HilanClient,
+    date: Date,
+    user_id: &str,
+    query: &str,
+    count: usize,
+) -> Result<Vec<ProjectItem>> {
+    let payload = serde_json::json!({
+        "prefixText": query.trim(),
+        "count": count,
+        "opName": "",
+        "parameters": format!("1,{}-{}-{},{}", date.year(), date.month(), date.day(), user_id),
+    });
+    let text = client
+        .asmx_call_with_body("HUtilService", "GetProjects", &payload.to_string())
+        .await
+        .context("search_projects")?;
+    parse_projects(&text).context("parse JSON from HUtilService/GetProjects")
+}
+
+/// Resolve a user-provided project code or name to a single [`ProjectItem`].
+pub async fn resolve_project(
+    client: &mut HilanClient,
+    date: Date,
+    user_id: &str,
+    requested: &str,
+) -> Result<ProjectItem> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("project cannot be empty");
+    }
+    let items = search_projects(client, date, user_id, trimmed, 20).await?;
+    select_project(trimmed, &items)
+}
+
+fn parse_projects(text: &str) -> Result<Vec<ProjectItem>> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).context("parse GetProjects JSON response")?;
+    if let Some(obj) = value.as_object() {
+        if let Some(d) = obj.get("d") {
+            if d.is_null() {
+                return Ok(Vec::new());
+            }
+            return serde_json::from_value::<Vec<ProjectItem>>(d.clone())
+                .context("deserialize GetProjects 'd' array");
+        }
+        anyhow::bail!("unexpected GetProjects JSON object without 'd' field");
+    }
+    serde_json::from_value::<Vec<ProjectItem>>(value).context("deserialize GetProjects list")
+}
+
+fn select_project(requested: &str, items: &[ProjectItem]) -> Result<ProjectItem> {
+    let needle = requested.trim();
+    if let Some(exact_id) = items.iter().find(|p| p.id.eq_ignore_ascii_case(needle)) {
+        return Ok(exact_id.clone());
+    }
+    if let Some(exact_name) = items.iter().find(|p| p.name.eq_ignore_ascii_case(needle)) {
+        return Ok(exact_name.clone());
+    }
+    let suffix_matches: Vec<&ProjectItem> = items
+        .iter()
+        .filter(|p| {
+            p.name
+                .split_once(" - ")
+                .is_some_and(|(_, label)| label.trim().eq_ignore_ascii_case(needle))
+        })
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Ok(suffix_matches[0].clone());
+    }
+    if items.is_empty() {
+        anyhow::bail!("No project found matching '{needle}'.");
+    }
+    let choices: Vec<&str> = items.iter().take(5).map(|p| p.name.as_str()).collect();
+    anyhow::bail!(
+        "No exact project match for '{needle}'. Suggestions: {}. Pass an exact project code or name.",
+        choices.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +464,40 @@ mod tests {
         assert_eq!(tasks[1].date, Date::new(2026, 4, 6).unwrap());
         assert_eq!(tasks[1].report_id, "00000000-0000-0000-0000-000000000000");
         assert_eq!(tasks[1].error_type, "63");
+    }
+
+    #[test]
+    fn parse_and_select_project_resolves_id_name_and_unique_suffix() {
+        let raw = r#"{"d":[
+            {"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null},
+            {"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1002","Name":"1002 - alpha ops","AdditionalParameters":null}
+        ]}"#;
+        let items = parse_projects(raw).expect("parse wrapped GetProjects response");
+        assert_eq!(items.len(), 2);
+
+        assert_eq!(select_project("1001", &items).unwrap().id, "1001");
+        assert_eq!(
+            select_project("1002 - ALPHA OPS", &items).unwrap().id,
+            "1002"
+        );
+        assert_eq!(select_project("alpha", &items).unwrap().id, "1001");
+
+        let ambig = select_project("alp", &items).expect_err("ambiguous prefix must fail");
+        assert!(ambig.to_string().contains("No exact project match"));
+
+        // A lone autocomplete result whose ID/name does not exactly match must fail
+        let lone_prefix = vec![ProjectItem {
+            id: "10010".to_string(),
+            name: "10010 - alpha".to_string(),
+        }];
+        let err = select_project("1001", &lone_prefix)
+            .expect_err("mistyped code must not silently match lone prefix");
+        assert!(err.to_string().contains("10010 - alpha"));
+
+        assert!(parse_projects(r#"{"d":null}"#).unwrap().is_empty());
+        assert!(parse_projects(r#"{"Message":"error"}"#).is_err());
+
+        let missing = select_project("zzz", &[]).expect_err("empty list must fail");
+        assert!(missing.to_string().contains("No project found"));
     }
 }

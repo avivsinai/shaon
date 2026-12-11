@@ -171,6 +171,7 @@ impl HilanProvider {
             entry_time: change.entry_time.clone(),
             exit_time: change.exit_time.clone(),
             comment: change.comment.clone(),
+            project: change.project.clone(),
             clear_entry: change.clear_entry,
             clear_exit: change.clear_exit,
             clear_comment: change.clear_comment,
@@ -279,6 +280,7 @@ impl HilanProvider {
                 "button_value": final_step.button_value,
                 "employee_id": final_step.employee_id,
                 "payload_display": payload_display,
+                "project": final_step.resolved_project,
                 "steps": steps.iter().map(|(label, preview)| serde_json::json!({
                     "label": label,
                     "url": preview.url,
@@ -369,10 +371,37 @@ impl AttendanceProvider for HilanProvider {
             })
             .map_err(|err| Self::attendance_write_error("attendance_fix_failed", err)),
             FixStrategy::ErrorWizardThenCalendar => {
+                // Resolve any requested project once up front so a bad code fails
+                // before step 1 and the calendar follow-up never performs a second
+                // network lookup after deletes have committed.
+                let resolved_project = match &submit.project {
+                    Some(query) => {
+                        self.client.ensure_authenticated().await.map_err(|err| {
+                            Self::attendance_write_error("attendance_fix_failed", err)
+                        })?;
+                        let bootstrap = api::bootstrap(&mut self.client).await.map_err(|err| {
+                            Self::attendance_write_error("attendance_fix_failed", err)
+                        })?;
+                        let project = api::resolve_project(
+                            &mut self.client,
+                            change.date,
+                            &bootstrap.user_id,
+                            query,
+                        )
+                        .await
+                        .map_err(|err| {
+                            Self::attendance_write_error("attendance_fix_failed", err)
+                        })?;
+                        Some(project)
+                    }
+                    None => None,
+                };
+
                 let clear_submit = Self::error_clear_submit(&submit);
-                let mut clear_preview = attendance::fix_error_day(
+                let mut clear_preview = attendance::fix_error_day_with_project(
                     &mut self.client,
                     &clear_submit,
+                    resolved_project.as_ref(),
                     &report_id,
                     &error_type,
                     mode.should_execute(),
@@ -493,8 +522,8 @@ impl AttendanceProvider for HilanProvider {
                 }));
                 calendar_context = refreshed_context;
 
-                let skip_submit =
-                    attendance::has_matching_report(&calendar_context, desired_type_code);
+                let skip_submit = submit.project.is_none()
+                    && attendance::has_matching_report(&calendar_context, desired_type_code);
 
                 if skip_submit {
                     completed.push(PartialCommitStep::skipped(
@@ -502,9 +531,10 @@ impl AttendanceProvider for HilanProvider {
                         "apply the requested attendance via the calendar page",
                     ));
                 } else {
-                    match attendance::submit_day_with_context(
+                    match attendance::submit_day_with_context_and_project(
                         &mut self.client,
                         &submit,
+                        resolved_project.as_ref(),
                         mode.should_execute(),
                         calendar_context,
                     )
@@ -641,6 +671,7 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: Some("office".to_string()),
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -711,6 +742,7 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: None,
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -731,6 +763,7 @@ mod tests {
             entry_time: None,
             exit_time: None,
             comment: None,
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -869,6 +902,7 @@ mod tests {
             button_value: "save".to_string(),
             employee_id: "27".to_string(),
             payload_display: "k=v".to_string(),
+            resolved_project: None,
             executed: true,
         };
 
@@ -894,6 +928,7 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: Some("home".to_string()),
+            project: None,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,

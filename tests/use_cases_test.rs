@@ -221,6 +221,7 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
         FillRangeOptions {
             attendance_type_code: None,
             hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: None,
             include_weekends: false,
             mode: WriteMode::DryRun,
         },
@@ -272,6 +273,7 @@ async fn fix_day_routes_target_and_change_through_provider() {
         &mut provider,
         &target,
         Some("0".to_string()),
+        None,
         None,
         WriteMode::DryRun,
     )
@@ -360,6 +362,7 @@ async fn auto_fill_only_targets_missing_days_and_respects_safety_cap() {
             type_code: Some("0".to_string()),
             type_display: "work day".to_string(),
             hours: None,
+            project: None,
             include_weekends: false,
             mode: WriteMode::DryRun,
             max_days: 10,
@@ -380,6 +383,7 @@ async fn auto_fill_only_targets_missing_days_and_respects_safety_cap() {
             type_code: Some("0".to_string()),
             type_display: "work day".to_string(),
             hours: None,
+            project: None,
             include_weekends: false,
             mode: WriteMode::Execute,
             max_days: 0,

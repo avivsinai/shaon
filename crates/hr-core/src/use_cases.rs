@@ -58,6 +58,7 @@ pub struct ResolvedAttendanceType {
 pub struct FillRangeOptions {
     pub attendance_type_code: Option<String>,
     pub hours: Option<(String, String)>,
+    pub project: Option<String>,
     pub include_weekends: bool,
     pub mode: WriteMode,
 }
@@ -67,6 +68,7 @@ pub struct AutoFillOptions {
     pub type_code: Option<String>,
     pub type_display: String,
     pub hours: Option<(String, String)>,
+    pub project: Option<String>,
     pub include_weekends: bool,
     pub mode: WriteMode,
     pub max_days: u32,
@@ -78,6 +80,8 @@ pub struct AutoFillDayResult {
     pub date: String,
     pub attendance_type: String,
     pub hours: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub status: String,
     pub error: Option<String>,
 }
@@ -217,6 +221,7 @@ pub async fn fill_range<P: AttendanceProvider>(
                 current,
                 options.attendance_type_code.clone(),
                 options.hours.clone(),
+                options.project.clone(),
             );
             previews.push(provider.submit_day(&change, options.mode).await?);
         }
@@ -230,6 +235,7 @@ pub async fn fix_day<P: AttendanceProvider>(
     target: &FixTarget,
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
+    project: Option<String>,
     mode: WriteMode,
 ) -> Result<WritePreview, ProviderError> {
     if attendance_type_code.is_none() && hours.is_none() {
@@ -251,6 +257,7 @@ pub async fn fix_day<P: AttendanceProvider>(
         entry_time,
         exit_time,
         comment: None,
+        project,
         clear_entry,
         clear_exit,
         clear_comment: false,
@@ -328,19 +335,40 @@ pub async fn auto_fill<P: AttendanceProvider>(
 
     let mut filled = Vec::new();
     for (date, change) in &candidates {
-        let (status, error) = if matches!(options.mode, WriteMode::Execute) {
+        let (status, error, resolved_project) = if matches!(options.mode, WriteMode::Execute) {
             match provider.submit_day(change, WriteMode::Execute).await {
-                Ok(_) => ("success".to_string(), None),
-                Err(err) => ("failed".to_string(), Some(err.to_string())),
+                Ok(preview) => (
+                    "success".to_string(),
+                    None,
+                    preview
+                        .debug_field("project")
+                        .map(str::to_string)
+                        .or_else(|| options.project.clone()),
+                ),
+                Err(err) => (
+                    "failed".to_string(),
+                    Some(err.to_string()),
+                    options.project.clone(),
+                ),
             }
+        } else if options.project.is_some() {
+            // Validate project resolution during dry-run preview and fail fast
+            // so bad or ambiguous project codes abort before `--execute`.
+            let preview = provider.submit_day(change, WriteMode::DryRun).await?;
+            let resolved = preview
+                .debug_field("project")
+                .map(str::to_string)
+                .or_else(|| options.project.clone());
+            ("would_fill".to_string(), None, resolved)
         } else {
-            ("would_fill".to_string(), None)
+            ("would_fill".to_string(), None, None)
         };
 
         filled.push(AutoFillDayResult {
             date: date.clone(),
             attendance_type: options.type_display.clone(),
             hours: hours_display.clone(),
+            project: resolved_project,
             status,
             error,
         });
@@ -489,6 +517,11 @@ pub fn print_auto_fill(result: &AutoFillResult) {
             .as_deref()
             .map(|hours| format!(" {hours}"))
             .unwrap_or_default();
+        let project_part = day
+            .project
+            .as_deref()
+            .map(|project| format!(" (project: {project})"))
+            .unwrap_or_default();
         let status_part = match day.status.as_str() {
             "would_fill" => " [would fill]".to_string(),
             "success" => " [filled]".to_string(),
@@ -499,8 +532,8 @@ pub fn print_auto_fill(result: &AutoFillResult) {
             other => format!(" [{other}]"),
         };
         println!(
-            "  {} \u{2014} {}{}{}",
-            day.date, day.attendance_type, hours_part, status_part
+            "  {} \u{2014} {}{}{}{}",
+            day.date, day.attendance_type, hours_part, project_part, status_part
         );
     }
 
@@ -522,11 +555,18 @@ pub fn print_auto_fill(result: &AutoFillResult) {
 
     println!();
     if result.mode == "dry_run" {
-        println!(
-            "Summary: {} days to fill, {} skipped",
-            result.summary.total_candidates, result.summary.skipped,
-        );
-        println!("Run with --execute to submit.");
+        if result.summary.failed > 0 {
+            println!(
+                "Summary: {} days ready, {} failed, {} skipped",
+                result.summary.filled, result.summary.failed, result.summary.skipped,
+            );
+        } else {
+            println!(
+                "Summary: {} days to fill, {} skipped",
+                result.summary.total_candidates, result.summary.skipped,
+            );
+            println!("Run with --execute to submit.");
+        }
     } else {
         println!(
             "Summary: {} filled, {} failed, {} skipped",
@@ -787,6 +827,7 @@ fn fill_change(
     date: Date,
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
+    project: Option<String>,
 ) -> AttendanceChange {
     let (entry_time, exit_time, clear_entry, clear_exit) = match hours {
         Some((entry, exit)) => (Some(entry), Some(exit), false, false),
@@ -800,6 +841,7 @@ fn fill_change(
         entry_time,
         exit_time,
         comment: None,
+        project,
         clear_entry,
         clear_exit,
         clear_comment: true,
@@ -819,6 +861,7 @@ fn auto_fill_change(date: Date, options: &AutoFillOptions) -> AttendanceChange {
         entry_time,
         exit_time,
         comment: None,
+        project: options.project.clone(),
         clear_entry,
         clear_exit,
         clear_comment: true,
