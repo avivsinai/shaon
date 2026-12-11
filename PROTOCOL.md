@@ -59,9 +59,9 @@ When step 1 returns a verification challenge, submit the same `LoginRequest` end
 POST https://{subdomain}.hilan.co.il/HilanCenter/Public/api/LoginApi/LoginRequest
 Content-Type: application/x-www-form-urlencoded
 
-username={username}&password={password}&orgId={orgId}&verificationCode={code}&saveBrowser=true&verificationMethod={1|2}
+username={username}&password={password}&orgId={orgId}&verificationCode={code}&saveBrowser={true|false}&verificationMethod={1|2}
 ```
-- `saveBrowser=true` (when offered) sets a long-lived trusted-browser cookie that shaon persists in its encrypted cookie store and retains across session re-authentications.
+- `saveBrowser=true` (when offered and explicitly opted in via `--save-browser` or the interactive confirmation prompt) sets a long-lived trusted-browser cookie that shaon persists in its encrypted cookie store and retains across session re-authentications.
 - To request a fresh SMS code on the same login session:
 ```
 POST https://{subdomain}.hilan.co.il/HilanCenter/Public/api/LoginApi/ResendSms

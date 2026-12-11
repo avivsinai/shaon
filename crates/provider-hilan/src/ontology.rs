@@ -208,7 +208,13 @@ pub async fn sync_from_calendar(client: &mut HilanClient, subdomain: &str) -> Re
             }
             map
         }
-        Err(_) => {
+        Err(err) => {
+            if err
+                .chain()
+                .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
+            {
+                return Err(err);
+            }
             // Absences API may not return all types — proceed with what we have
             HashMap::new()
         }

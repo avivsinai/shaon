@@ -20,12 +20,19 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 static ORG_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     // Match OrgId in both plain JSON ("OrgId":"1234") and escaped JSON (\"OrgId\":\"1234\")
     Regex::new(r#"\\?"OrgId\\?"[:\s]*\\?"(\d+)\\?""#).expect("invalid OrgId regex")
 });
+
+static PHONE_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Match unmasked phone-like digit sequences (7+ digits, optionally with +, spaces, dashes, parens)
+    Regex::new(r"\+?\d[\d\s\-()]{5,}\d").expect("invalid phone hint regex")
+});
+
+const MAX_PROVIDER_TEXT_CHARS: usize = 200;
 
 // Static scraper selectors used in form + table parsing. Building a Selector
 // allocates; pre-compile once so hot paths don't pay the cost per call.
@@ -194,7 +201,7 @@ impl fmt::Display for TwoFactorRequiredError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Two-factor verification ({}) required. Run `shaon auth` in an interactive terminal to enter the verification code and trust this device.",
+            "Two-factor verification ({}) required. Run `shaon auth` in an interactive terminal to enter the verification code.",
             self.challenge.method
         )
     }
@@ -236,15 +243,126 @@ struct ResendSmsResponse {
     error_message: Option<String>,
 }
 
-fn non_empty(value: Option<String>) -> Option<String> {
-    value.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Two-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
         } else {
-            Some(trimmed.to_string())
+            out.push(ch);
         }
-    })
+    }
+    out
+}
+
+/// Sanitize server-supplied text before displaying it in errors or terminal prompts:
+/// strips ANSI escape sequences and control characters, collapses whitespace, and
+/// bounds the output length.
+pub fn sanitize_provider_text(input: &str, max_chars: usize) -> Option<String> {
+    let stripped = strip_ansi_sequences(input);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            cleaned.push(' ');
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || max_chars == 0 {
+        return None;
+    }
+
+    if collapsed.chars().count() <= max_chars {
+        Some(collapsed)
+    } else if max_chars <= 3 {
+        Some(collapsed.chars().take(max_chars).collect())
+    } else {
+        let mut truncated: String = collapsed.chars().take(max_chars - 3).collect();
+        truncated.push_str("...");
+        Some(truncated)
+    }
+}
+
+/// Mask a phone number hint so at most the last 4 digits are displayed.
+pub fn mask_phone_hint(input: &str) -> Option<String> {
+    let stripped = strip_ansi_sequences(input);
+    let digits: String = stripped.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    Some(format!("***{}", &digits[digits.len() - 4..]))
+}
+
+fn sanitize_sent_text(
+    sent_text: Option<String>,
+    raw_phone: Option<&str>,
+    masked_phone: Option<&str>,
+) -> Option<String> {
+    let mut text = sent_text?;
+    if let (Some(raw), Some(masked)) = (raw_phone.map(str::trim), masked_phone) {
+        if !raw.is_empty() && raw != masked {
+            text = text.replace(raw, masked);
+        }
+    }
+    let redacted = PHONE_HINT_RE.replace_all(&text, |caps: &regex::Captures<'_>| {
+        let matched = &caps[0];
+        let digits: String = matched.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 7 {
+            format!("***{}", &digits[digits.len() - 4..])
+        } else {
+            matched.to_string()
+        }
+    });
+    sanitize_provider_text(&redacted, MAX_PROVIDER_TEXT_CHARS)
+}
+
+fn sanitize_error_body(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(msg) = json.get("Message").and_then(|v| v.as_str()) {
+            return sanitize_provider_text(msg, MAX_PROVIDER_TEXT_CHARS);
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype") {
+        return None;
+    }
+    sanitize_provider_text(trimmed, MAX_PROVIDER_TEXT_CHARS)
 }
 
 fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<LoginOutcome> {
@@ -255,16 +373,21 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
         );
     }
 
+    let sanitized_error = login
+        .error_message
+        .as_deref()
+        .and_then(|m| sanitize_provider_text(m, MAX_PROVIDER_TEXT_CHARS));
+
     match login.code {
         Some(
             LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS | LOGIN_CODE_VERIFICATION_MAX_ATTEMPTS_EXCEEDED,
         ) => {
-            let msg = non_empty(login.error_message)
+            let msg = sanitized_error
                 .unwrap_or_else(|| "Maximum verification attempts exceeded".to_string());
             bail!("Verification failed: {msg}");
         }
         Some(LOGIN_CODE_VERIFICATION_SEND_ERROR) => {
-            let msg = non_empty(login.error_message)
+            let msg = sanitized_error
                 .unwrap_or_else(|| "Hilan failed to send the verification code".to_string());
             bail!("Verification code send error: {msg}");
         }
@@ -286,17 +409,26 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
         if method == VerificationMethod::None && login.is_show_sms_login == Some(true) {
             method = VerificationMethod::Sms;
         }
-        let save_browser_text = non_empty(login.save_browser_text);
+        let save_browser_text = login
+            .save_browser_text
+            .as_deref()
+            .and_then(|s| sanitize_provider_text(s, MAX_PROVIDER_TEXT_CHARS));
         let save_browser_offered = login
             .is_show_verification_code
             .unwrap_or(save_browser_text.is_some());
+        let masked_phone = login.cell_phone.as_deref().and_then(mask_phone_hint);
+        let sent_text = sanitize_sent_text(
+            login.verification_code_sent_text,
+            login.cell_phone.as_deref(),
+            masked_phone.as_deref(),
+        );
 
         return Ok(LoginOutcome::VerificationRequired(VerificationChallenge {
             method,
             code: login.code,
-            message: non_empty(login.error_message),
-            sent_text: non_empty(login.verification_code_sent_text),
-            cell_phone: non_empty(login.cell_phone),
+            message: sanitized_error,
+            sent_text,
+            cell_phone: masked_phone,
             save_browser_offered,
             save_browser_text,
         }));
@@ -314,8 +446,7 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
                 );
             }
             _ => {
-                let msg = non_empty(login.error_message)
-                    .unwrap_or_else(|| "Unknown login error".to_string());
+                let msg = sanitized_error.unwrap_or_else(|| "Unknown login error".to_string());
                 bail!("Login failed: {msg}");
             }
         }
@@ -596,7 +727,8 @@ impl HilanClient {
             if parsed.is_fail == Some(true) {
                 let msg = parsed
                     .error_message
-                    .filter(|m| !m.trim().is_empty())
+                    .as_deref()
+                    .and_then(|m| sanitize_provider_text(m, MAX_PROVIDER_TEXT_CHARS))
                     .unwrap_or_else(|| "Unable to resend verification SMS".to_string());
                 bail!("Resend verification SMS failed: {msg}");
             }
@@ -620,7 +752,7 @@ impl HilanClient {
         );
 
         tracing::debug!("POST {}", url);
-        let mut pw = password.to_string();
+        let pw = Zeroizing::new(password.to_string());
 
         let method_code =
             verification.and_then(|(_, method, _)| method.as_code().map(|c| c.to_string()));
@@ -644,7 +776,7 @@ impl HilanClient {
             .send()
             .await
             .context("POST login request")?;
-        pw.zeroize();
+        drop(pw);
 
         let login: LoginResponse = resp.json().await.context("parse login response")?;
         let outcome = classify_login_response(&self.base_url, login)?;
@@ -1494,11 +1626,14 @@ impl HilanClient {
             })
             .await?;
         if !response.status.is_success() {
-            bail!(
-                "{service}/{method} returned HTTP {}: {}",
-                response.status,
-                response.body
-            );
+            match sanitize_error_body(&response.body) {
+                Some(msg) => bail!(
+                    "{service}/{method} returned HTTP {}: {}",
+                    response.status,
+                    msg
+                ),
+                None => bail!("{service}/{method} returned HTTP {}", response.status),
+            }
         }
         Ok(response.body)
     }
@@ -3951,6 +4086,126 @@ mod tests {
         );
 
         drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn sanitize_provider_text_strips_ansi_control_chars_and_bounds_length() {
+        let dirty = "\x1b[31mLogin\x1b[0m\r\nfailed\x07\x00\t  bad\x1b]0;title\x07 input";
+        assert_eq!(
+            sanitize_provider_text(dirty, 200).as_deref(),
+            Some("Login failed bad input")
+        );
+
+        let long = "a".repeat(300);
+        let bounded = sanitize_provider_text(&long, 50).expect("bounded");
+        assert_eq!(bounded.chars().count(), 50);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn mask_phone_hint_keeps_only_last_four_digits() {
+        assert_eq!(mask_phone_hint("050-123-4567").as_deref(), Some("***4567"));
+        assert_eq!(
+            mask_phone_hint("+972 50 123 4567").as_deref(),
+            Some("***4567")
+        );
+        assert_eq!(mask_phone_hint("***1234").as_deref(), Some("***1234"));
+        assert_eq!(
+            mask_phone_hint("0501234567\x1b[31m").as_deref(),
+            Some("***4567")
+        );
+        assert_eq!(mask_phone_hint("123"), None);
+    }
+
+    #[test]
+    fn classify_login_response_sanitizes_messages_and_masks_phone_hints() {
+        let login: LoginResponse = serde_json::from_str(
+            r#"{
+                "IsFail": true,
+                "Code": 21,
+                "IsShowVerification": true,
+                "VerificationMethod": 1,
+                "ErrorMessage": "\u001b[31mBad code\u001b[0m\r\nretry",
+                "VerificationCodeSentText": "Code sent to 050-123-4567\u001b[2J",
+                "CellPhone": "050-123-4567",
+                "IsShowVerificationCode": true
+            }"#,
+        )
+        .unwrap();
+
+        let outcome = classify_login_response("https://example.hilan.co.il", login).unwrap();
+        match outcome {
+            LoginOutcome::VerificationRequired(challenge) => {
+                assert_eq!(challenge.cell_phone.as_deref(), Some("***4567"));
+                assert_eq!(challenge.sent_text.as_deref(), Some("Code sent to ***4567"));
+                assert_eq!(challenge.message.as_deref(), Some("Bad code retry"));
+            }
+            LoginOutcome::Authenticated => panic!("expected VerificationRequired"),
+        }
+    }
+
+    #[test]
+    fn sanitize_error_body_drops_html_and_stack_traces() {
+        let html = "<!DOCTYPE html><html><body>Internal Server Error <script>alert(1)</script></body></html>";
+        assert_eq!(sanitize_error_body(html), None);
+
+        let asmx_json = r#"{"Message":"Session \u001b[31mexpired\u001b[0m","StackTrace":"at Hilan.Secret.Internal()","ExceptionType":"System.Exception"}"#;
+        let sanitized = sanitize_error_body(asmx_json).expect("sanitized message");
+        assert_eq!(sanitized, "Session expired");
+        assert!(!sanitized.contains("StackTrace"));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn sync_from_calendar_preserves_two_factor_required_from_absences_fetch() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("sync-from-calendar-2fa");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let calendar_html = r#"<html><body><form id="aspnetForm">
+            <input type="hidden" name="__VIEWSTATE" value="vs" />
+            <select name="ctl00$mp$Symbol.SymbolId">
+                <option value="0">Work Day</option>
+                <option value="120">Work From Home</option>
+            </select>
+        </form></body></html>"#;
+
+        let (base_url, handle, _recorded) = spawn_test_server(vec![
+            // 1. GET calendar page succeeds with dropdown types
+            http_response(calendar_html, "text/html; charset=utf-8"),
+            // 2. POST absences API redirects to login (session expired)
+            http_redirect("/HilanCenter/Login/Default.aspx"),
+            http_response("<html>login</html>", "text/html; charset=utf-8"),
+            // 3. Re-login fetches OrgId then hits 2FA challenge
+            http_response(
+                r#"<script>window.bootstrap={"OrgId":"4321"}</script>"#,
+                "text/html; charset=utf-8",
+            ),
+            http_response(
+                r#"{"IsFail":true,"Code":21,"IsShowVerification":true,"VerificationMethod":1}"#,
+                "application/json",
+            ),
+        ]);
+
+        let mut client = build_test_client(base_url, true);
+        let subdomain = client.config.subdomain.clone();
+        let err = crate::ontology::sync_from_calendar(&mut client, &subdomain)
+            .await
+            .expect_err("sync_from_calendar must propagate TwoFactorRequiredError");
+
+        assert!(
+            err.chain()
+                .any(|cause| cause.is::<TwoFactorRequiredError>()),
+            "expected TwoFactorRequiredError in error chain, got: {err:#}"
+        );
+        assert!(
+            !crate::ontology::ontology_path(&subdomain).exists(),
+            "partial ontology cache must not be written when 2FA interrupts absences fetch"
+        );
+
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }

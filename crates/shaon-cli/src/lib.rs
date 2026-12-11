@@ -14,6 +14,8 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use hr_core::use_cases;
 use provider_hilan::{attendance, client, ontology, Config, HilanProvider};
@@ -303,9 +305,9 @@ struct AuthArgs {
     #[arg(long)]
     force_prompt: bool,
 
-    /// Do not ask Hilan to remember this browser during 2-step verification
+    /// Opt in to asking Hilan to remember this browser during 2-step verification
     #[arg(long)]
-    no_save_browser: bool,
+    save_browser: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -621,15 +623,8 @@ pub async fn run() -> Result<()> {
         return run_mcp_server().await;
     }
 
-    let filter = if cli.verbose {
-        "debug"
-    } else if cli.quiet {
-        "error"
-    } else {
-        "info"
-    };
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(build_log_filter(cli.verbose, cli.quiet))
         .with_writer(std::io::stderr)
         .init();
 
@@ -721,8 +716,21 @@ fn two_factor_json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
     None
 }
 
+fn build_log_filter(verbose: bool, quiet: bool) -> tracing_subscriber::EnvFilter {
+    let base = if verbose {
+        "debug"
+    } else if quiet {
+        "error"
+    } else {
+        "info"
+    };
+    tracing_subscriber::EnvFilter::new(format!(
+        "{base},cookie_store=warn,reqwest_cookie_store=warn,hyper=warn,hyper_util=warn,h2=warn"
+    ))
+}
+
 async fn run_auth(config: Config, json: bool, args: AuthArgs) -> Result<()> {
-    let save_browser = !args.no_save_browser;
+    let save_browser = args.save_browser;
 
     if args.force_prompt {
         prompt_and_store_credentials(config, json, save_browser).await?;
@@ -807,65 +815,163 @@ async fn prompt_and_store_credentials(
     Ok(committed)
 }
 
+const MAX_VERIFICATION_ATTEMPTS: usize = 5;
+const MAX_SMS_RESENDS: usize = 3;
+const SMS_RESEND_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResendBlocked {
+    LimitReached { max: usize },
+    Cooldown { remaining: Duration },
+}
+
+#[derive(Debug, Clone)]
+struct ResendLimiter {
+    max_resends: usize,
+    cooldown: Duration,
+    used: usize,
+    last_attempt: Option<Instant>,
+}
+
+impl ResendLimiter {
+    fn new(max_resends: usize, cooldown: Duration) -> Self {
+        Self {
+            max_resends,
+            cooldown,
+            used: 0,
+            last_attempt: None,
+        }
+    }
+
+    fn check(&self, now: Instant) -> std::result::Result<(), ResendBlocked> {
+        if self.used >= self.max_resends {
+            return Err(ResendBlocked::LimitReached {
+                max: self.max_resends,
+            });
+        }
+        if let Some(last) = self.last_attempt {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < self.cooldown {
+                return Err(ResendBlocked::Cooldown {
+                    remaining: self.cooldown - elapsed,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_attempt(&mut self, now: Instant) {
+        self.used = self.used.saturating_add(1);
+        self.last_attempt = Some(now);
+    }
+
+    fn remaining_resends(&self) -> usize {
+        self.max_resends.saturating_sub(self.used)
+    }
+}
+
+fn parse_yes_no_default_no(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn prompt_save_browser() -> Result<bool> {
+    eprint!("Remember this browser for future logins? [y/N]: ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let bytes = std::io::stdin()
+        .read_line(&mut answer)
+        .context("read browser trust preference from terminal")?;
+    if bytes == 0 {
+        bail!("Verification cancelled.");
+    }
+    Ok(parse_yes_no_default_no(&answer))
+}
+
 async fn complete_interactive_verification(
     client: &mut HilanClient,
     password: &str,
     mut challenge: VerificationChallenge,
-    save_browser: bool,
+    save_browser_flag: bool,
     json: bool,
 ) -> Result<()> {
     if json || !std::io::stdin().is_terminal() {
         return Err(TwoFactorRequiredError { challenge }.into());
     }
 
-    print_verification_banner(&challenge, save_browser);
+    print_verification_banner(&challenge, save_browser_flag);
 
-    const MAX_ATTEMPTS: usize = 5;
+    let mut save_browser_decision = if save_browser_flag { Some(true) } else { None };
     let mut attempts = 0usize;
-    let stdin = std::io::stdin();
-    let mut input = String::new();
+    let mut resend_limiter = ResendLimiter::new(MAX_SMS_RESENDS, SMS_RESEND_COOLDOWN);
 
     loop {
-        let prompt = match challenge.method {
-            VerificationMethod::Sms => "Enter SMS verification code (or type 'resend'): ",
-            VerificationMethod::Authenticator => "Enter authenticator verification code: ",
-            VerificationMethod::None | VerificationMethod::Unknown(_) => {
-                "Enter verification code: "
-            }
-        };
-        eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
-
-        input.clear();
-        let bytes = stdin
-            .read_line(&mut input)
-            .context("read verification code from terminal")?;
-        if bytes == 0 {
-            bail!("Verification cancelled.");
+        if challenge.save_browser_offered && save_browser_decision.is_none() {
+            save_browser_decision = Some(prompt_save_browser()?);
         }
 
-        let code = input.trim();
+        let prompt = match challenge.method {
+            VerificationMethod::Sms => {
+                "Enter SMS verification code (input is hidden; type 'resend' for a new SMS): "
+            }
+            VerificationMethod::Authenticator => {
+                "Enter authenticator verification code (input is hidden): "
+            }
+            VerificationMethod::None | VerificationMethod::Unknown(_) => {
+                "Enter verification code (input is hidden): "
+            }
+        };
+
+        let raw_input = match rpassword::prompt_password(prompt) {
+            Ok(value) => Zeroizing::new(value),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                bail!("Verification cancelled.");
+            }
+            Err(err) => return Err(err).context("read verification code from terminal"),
+        };
+
+        let code = raw_input.trim();
         if code.is_empty() {
             eprintln!("Please enter the verification code.");
             continue;
         }
 
         if challenge.method == VerificationMethod::Sms && code.eq_ignore_ascii_case("resend") {
-            match client.resend_verification_sms().await {
-                Ok(()) => eprintln!("Requested a new verification SMS."),
-                Err(err) => eprintln!(
-                    "Could not resend SMS ({err}). You can still enter your existing code."
-                ),
+            drop(raw_input);
+            match resend_limiter.check(Instant::now()) {
+                Ok(()) => {
+                    let result = client.resend_verification_sms().await;
+                    resend_limiter.record_attempt(Instant::now());
+                    match result {
+                        Ok(()) => eprintln!(
+                            "Requested a new verification SMS ({} resend(s) remaining).",
+                            resend_limiter.remaining_resends()
+                        ),
+                        Err(err) => eprintln!(
+                            "Could not resend SMS ({err}). You can still enter your existing code."
+                        ),
+                    }
+                }
+                Err(ResendBlocked::LimitReached { max }) => {
+                    eprintln!(
+                        "Maximum SMS resends ({max}) reached. Enter your existing code or re-run `shaon auth`."
+                    );
+                }
+                Err(ResendBlocked::Cooldown { remaining }) => {
+                    let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+                    eprintln!("Please wait {secs}s before requesting another SMS.");
+                }
             }
             continue;
         }
 
         attempts += 1;
-        let should_save = save_browser && challenge.save_browser_offered;
-        match client
+        let should_save = challenge.save_browser_offered && save_browser_decision.unwrap_or(false);
+        let outcome = client
             .complete_verification_with_password(password, code, challenge.method, should_save)
-            .await?
-        {
+            .await;
+        drop(raw_input);
+
+        match outcome? {
             LoginOutcome::Authenticated => {
                 eprintln!("Verification succeeded.");
                 return Ok(());
@@ -878,7 +984,7 @@ async fn complete_interactive_verification(
                 });
                 eprintln!("{reason}");
                 challenge = merge_verification_challenge(&challenge, next);
-                if attempts >= MAX_ATTEMPTS {
+                if attempts >= MAX_VERIFICATION_ATTEMPTS {
                     bail!("Too many verification attempts. Re-run `shaon auth` to try again.");
                 }
             }
@@ -886,7 +992,7 @@ async fn complete_interactive_verification(
     }
 }
 
-fn print_verification_banner(challenge: &VerificationChallenge, save_browser: bool) {
+fn print_verification_banner(challenge: &VerificationChallenge, save_browser_flag: bool) {
     if let Some(sent_text) = &challenge.sent_text {
         match &challenge.cell_phone {
             Some(phone) if !sent_text.contains(phone) => {
@@ -913,10 +1019,8 @@ fn print_verification_banner(challenge: &VerificationChallenge, save_browser: bo
         }
     }
 
-    if save_browser && challenge.save_browser_offered {
-        eprintln!(
-            "This device will be remembered for future logins (pass --no-save-browser to opt out)."
-        );
+    if save_browser_flag && challenge.save_browser_offered {
+        eprintln!("This browser will be remembered for future logins (--save-browser).");
     }
 }
 
@@ -2132,20 +2236,112 @@ mod tests {
     }
 
     #[test]
-    fn auth_force_prompt_flag_parses() {
-        let cli = Cli::try_parse_from(["shaon", "auth", "--force-prompt", "--no-save-browser"])
-            .expect("parse auth");
-
-        match cli.command {
+    fn auth_save_browser_flag_defaults_false_and_requires_opt_in() {
+        let default_cli = Cli::try_parse_from(["shaon", "auth"]).expect("parse default auth");
+        match default_cli.command {
             Commands::Auth(AuthArgs {
                 force_prompt,
-                no_save_browser,
+                save_browser,
             }) => {
-                assert!(force_prompt);
-                assert!(no_save_browser);
+                assert!(!force_prompt);
+                assert!(!save_browser);
             }
             other => panic!("unexpected command shape: {other:?}"),
         }
+
+        let opt_in_cli = Cli::try_parse_from(["shaon", "auth", "--force-prompt", "--save-browser"])
+            .expect("parse auth with --save-browser");
+        match opt_in_cli.command {
+            Commands::Auth(AuthArgs {
+                force_prompt,
+                save_browser,
+            }) => {
+                assert!(force_prompt);
+                assert!(save_browser);
+            }
+            other => panic!("unexpected command shape: {other:?}"),
+        }
+
+        let removed_flag = Cli::try_parse_from(["shaon", "auth", "--no-save-browser"]);
+        assert!(removed_flag.is_err());
+    }
+
+    #[test]
+    fn parse_yes_no_default_no_requires_explicit_yes() {
+        assert!(!parse_yes_no_default_no(""));
+        assert!(!parse_yes_no_default_no("   \n"));
+        assert!(!parse_yes_no_default_no("n"));
+        assert!(!parse_yes_no_default_no("no"));
+        assert!(!parse_yes_no_default_no("maybe"));
+        assert!(parse_yes_no_default_no("y"));
+        assert!(parse_yes_no_default_no("Y\n"));
+        assert!(parse_yes_no_default_no("yes"));
+        assert!(parse_yes_no_default_no(" YES "));
+    }
+
+    #[test]
+    fn resend_limiter_enforces_cooldown_and_max_count_including_failed_sends() {
+        let start = Instant::now();
+        let mut limiter = ResendLimiter::new(2, Duration::from_secs(30));
+
+        assert_eq!(limiter.check(start), Ok(()));
+        // Simulate a failed send attempt — still counts toward cooldown and limit.
+        limiter.record_attempt(start);
+        assert_eq!(limiter.remaining_resends(), 1);
+
+        assert_eq!(
+            limiter.check(start + Duration::from_secs(10)),
+            Err(ResendBlocked::Cooldown {
+                remaining: Duration::from_secs(20),
+            })
+        );
+
+        let after_cooldown = start + Duration::from_secs(30);
+        assert_eq!(limiter.check(after_cooldown), Ok(()));
+        limiter.record_attempt(after_cooldown);
+        assert_eq!(limiter.remaining_resends(), 0);
+
+        // Even well past cooldown, the bounded resend count blocks further attempts.
+        assert_eq!(
+            limiter.check(after_cooldown + Duration::from_secs(120)),
+            Err(ResendBlocked::LimitReached { max: 2 })
+        );
+    }
+
+    #[test]
+    fn build_log_filter_blocks_cookie_library_debug_logs_even_when_verbose() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct CaptureTargets(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureTargets {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(event.metadata().target().to_string());
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(build_log_filter(true, false))
+            .with(CaptureTargets(captured.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "cookie_store", "secret cookie=abc");
+            tracing::debug!(target: "reqwest_cookie_store", "secret cookie=xyz");
+            tracing::debug!(target: "hyper", "cookie header");
+            tracing::debug!(target: "provider_hilan", "allowed debug");
+            tracing::warn!(target: "cookie_store", "warn allowed");
+        });
+
+        let targets = captured.lock().unwrap();
+        assert_eq!(targets.as_slice(), &["provider_hilan", "cookie_store"]);
     }
 
     #[test]
