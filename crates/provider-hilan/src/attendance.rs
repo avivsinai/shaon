@@ -1331,8 +1331,14 @@ pub(crate) async fn submit_day_with_context_and_project(
     let mut deleted_count = 0usize;
 
     if let Some(desired_type_code) = submit.attendance_type_code.as_deref() {
-        let (delete_previews, refreshed_context) =
-            delete_conflicting_absence_reports(client, context, desired_type_code, execute).await?;
+        let (delete_previews, refreshed_context) = delete_conflicting_absence_reports(
+            client,
+            context,
+            desired_type_code,
+            submit.project.is_some().then_some(submit),
+            execute,
+        )
+        .await?;
         deleted_count = delete_previews.len();
         steps.extend(delete_previews.into_iter().map(|preview| {
             (
@@ -1406,6 +1412,7 @@ pub(crate) async fn submit_day_with_context_and_project(
                 client,
                 refreshed_context,
                 desired_type_code,
+                submit.project.is_some().then_some(submit),
                 execute,
             )
             .await?;
@@ -1744,15 +1751,50 @@ pub(crate) async fn delete_calendar_report(
     ))
 }
 
+#[derive(Debug)]
+pub(crate) struct PartialDeleteError {
+    pub(crate) date: Date,
+    pub(crate) committed: Vec<SubmitPreview>,
+    pub(crate) source: anyhow::Error,
+}
+
+impl std::fmt::Display for PartialDeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "partial commit for {}: deleted {} conflicting calendar row(s), then follow-up step failed: {:#}",
+            self.date.strftime("%Y-%m-%d"),
+            self.committed.len(),
+            self.source,
+        )
+    }
+}
+
+impl std::error::Error for PartialDeleteError {}
+
 pub(crate) async fn delete_conflicting_absence_reports(
     client: &mut HilanClient,
     mut context: CalendarSubmitContext,
     desired_type_code: &str,
+    project_submit: Option<&AttendanceSubmit>,
     execute: bool,
 ) -> Result<(Vec<SubmitPreview>, CalendarSubmitContext)> {
     let mut previews = Vec::new();
 
     loop {
+        if execute && !previews.is_empty() {
+            if let Some(submit) = project_submit {
+                if let Err(err) = validate_calendar_project_target(&context, submit) {
+                    return Err(PartialDeleteError {
+                        date: context.date,
+                        committed: previews,
+                        source: err,
+                    }
+                    .into());
+                }
+            }
+        }
+
         let Some(report) = conflicting_absence_reports(&context, desired_type_code)
             .into_iter()
             .next()
@@ -1763,22 +1805,35 @@ pub(crate) async fn delete_conflicting_absence_reports(
         let deleted_object_id = report.object_id.clone();
         let previous_context = context.clone();
         let (preview, refreshed_context, response_has_grid) =
-            delete_calendar_report(client, &context, &report, execute).await?;
+            match delete_calendar_report(client, &context, &report, execute).await {
+                Ok(result) => result,
+                Err(err) if execute && !previews.is_empty() => {
+                    return Err(PartialDeleteError {
+                        date: context.date,
+                        committed: previews,
+                        source: err,
+                    }
+                    .into());
+                }
+                Err(err) => return Err(err),
+            };
         previews.push(preview);
         context = if execute && !response_has_grid {
             // An accepted delete can return a minimal delta with only
             // script/hidden fields (no updated grid or row controls). Reload
             // the fresh selected-day form so subsequent validation and replay
             // see the real post-delete fields and rows.
-            load_calendar_submit_context(client, context.date)
-                .await
-                .with_context(|| {
-                    format!(
-                        "partial commit for {}: deleted {} conflicting calendar row(s), then reloading selected-day form failed",
-                        context.date.strftime("%Y-%m-%d"),
-                        previews.len(),
-                    )
-                })?
+            match load_calendar_submit_context(client, context.date).await {
+                Ok(reloaded) => reloaded,
+                Err(err) => {
+                    return Err(PartialDeleteError {
+                        date: context.date,
+                        committed: previews,
+                        source: err.context("reloading selected-day form failed"),
+                    }
+                    .into());
+                }
+            }
         } else {
             merge_deleted_report_context(
                 previous_context,
@@ -2237,16 +2292,32 @@ fn parse_calendar_existing_reports_checked(
     let mut all_symbol_matched = true;
 
     for dom_row in dom_rows {
-        let exact_symbol_idx = dom_row.symbol_code.as_deref().and_then(|dom_sym| {
-            data_rows.iter().enumerate().find_map(|(idx, row)| {
-                (!used[idx]
-                    && row.symbol.as_ref().and_then(|s| s.first.as_deref()) == Some(dom_sym))
-                .then_some(idx)
+        let matching_indices: Vec<usize> = dom_row
+            .symbol_code
+            .as_deref()
+            .map(|dom_sym| {
+                data_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, row)| {
+                        (!used[idx]
+                            && row.symbol.as_ref().and_then(|s| s.first.as_deref())
+                                == Some(dom_sym))
+                        .then_some(idx)
+                    })
+                    .collect()
             })
-        });
-        let match_idx = match exact_symbol_idx {
-            Some(idx) => Some(idx),
-            None => {
+            .unwrap_or_default();
+        let match_idx = match matching_indices.as_slice() {
+            [only] => Some(*only),
+            [first, ..] => {
+                // Multiple distinct server records share this symbol; retain
+                // first-unused pairing for legacy submits, but mark unverified
+                // so project mode rejects before any write.
+                all_symbol_matched = false;
+                Some(*first)
+            }
+            [] => {
                 // Legacy fallback: retain first-unused pairing for non-project
                 // submits, but mark the row list unverified for project mode.
                 all_symbol_matched = false;

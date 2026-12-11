@@ -508,12 +508,24 @@ impl AttendanceProvider for HilanProvider {
                         &mut self.client,
                         calendar_context,
                         desired_type_code,
+                        submit.project.is_some().then_some(&submit),
                         mode.should_execute(),
                     )
                     .await
                     {
                         Ok(pair) => pair,
                         Err(err) => {
+                            if let Some(partial) =
+                                err.downcast_ref::<attendance::PartialDeleteError>()
+                            {
+                                for preview in &partial.committed {
+                                    completed.push(PartialCommitStep::committed_from_preview(
+                                        "delete_conflict",
+                                        "delete the conflicting calendar row before applying the requested attendance",
+                                        preview,
+                                    ));
+                                }
+                            }
                             return Err(partial_commit_error(
                             change.date,
                             Some(desired_type_code),
