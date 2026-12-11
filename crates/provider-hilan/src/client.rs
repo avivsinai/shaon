@@ -1112,13 +1112,21 @@ impl HilanClient {
         Ok(response.body)
     }
 
-    /// Call an ASMX JSON API endpoint.
+    /// Call an ASMX JSON API endpoint (`POST /Hilannetv2/Services/Public/WS/{service}.asmx/{method}`)
+    /// with an empty `{}` body. Retries on transient errors and re-authenticates on session expiry.
     ///
-    /// `POST /Hilannetv2/Services/Public/WS/{service}.asmx/{method}`
-    /// with `Content-Type: application/json` and body `{}`.
-    /// Retries on transient errors and re-authenticates on session expiry.
-    /// These are read-only JSON-RPC calls, safe to retry.
+    /// Use [`Self::asmx_call_with_body`] when the endpoint expects JSON parameters.
     pub async fn asmx_call(&mut self, service: &str, method: &str) -> Result<String> {
+        self.asmx_call_with_body(service, method, "{}").await
+    }
+
+    /// Invoke a read-only ASMX JSON-RPC endpoint with an explicit JSON request body.
+    pub async fn asmx_call_with_body(
+        &mut self,
+        service: &str,
+        method: &str,
+        body: &str,
+    ) -> Result<String> {
         let url = format!(
             "{}/Hilannetv2/Services/Public/WS/{}.asmx/{}",
             self.base_url, service, method
@@ -1129,7 +1137,7 @@ impl HilanClient {
             .send_with_retry(&format!("POST {url}"), true, |c| {
                 c.post(&url)
                     .header("Content-Type", "application/json")
-                    .body("{}")
+                    .body(body.to_string())
             })
             .await?;
         if !response.status.is_success() {
@@ -2134,6 +2142,8 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: Some("home".to_string()),
+            project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
@@ -2790,6 +2800,8 @@ mod tests {
                     entry_time: Some("09:00".to_string()),
                     exit_time: Some("18:00".to_string()),
                     comment: None,
+                    project: None,
+                    project_exact_id: false,
                     clear_entry: false,
                     clear_exit: false,
                     clear_comment: false,
@@ -2919,6 +2931,8 @@ mod tests {
                     entry_time: Some("09:00".to_string()),
                     exit_time: Some("18:00".to_string()),
                     comment: None,
+                    project: None,
+                    project_exact_id: false,
                     clear_entry: false,
                     clear_exit: false,
                     clear_comment: false,
@@ -3250,6 +3264,998 @@ mod tests {
                 Some("")
             );
         }
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn with_project_picker(html: String, employee_id: &str, date: Date, row_name: &str) -> String {
+        let picker = input_field(
+            &format!(
+                "ctl00$mp$RG_Days_{}_{:04}_{:02}$cellOf_Project.ProjectForView_EmployeeReports_{row_name}$ctl00",
+                employee_id,
+                date.year(),
+                date.month()
+            ),
+            "Type project code/name",
+        );
+        html.replace("</form>", &format!("{picker}</form>"))
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_resolves_and_posts_project_fields() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, false, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+            )]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let preview = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("alpha".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect("submit day with project");
+
+        assert!(preview.executed);
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2].path,
+            "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects"
+        );
+        let project_req: serde_json::Value =
+            serde_json::from_str(&requests[2].body).expect("parse GetProjects request");
+        assert_eq!(project_req["prefixText"], "alpha");
+        assert_eq!(project_req["opName"], "");
+        assert_eq!(project_req["parameters"], "1,2026-4-10,460627");
+
+        let save_body = parse_form_body(&requests[4].body);
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00")
+                .map(String::as_str),
+            Some("1001 - alpha")
+        );
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value")
+                .map(String::as_str),
+            Some("1001")
+        );
+        let dirty_json = save_body
+            .get("ctl00_mp_RG_Days_460627_2026_04_reportsGrid_data")
+            .expect("reportsGrid_data dirty fields");
+        let dirty_rows: serde_json::Value =
+            serde_json::from_str(dirty_json).expect("parse dirty fields json");
+        assert_eq!(
+            dirty_rows[0]["DirtyFields"]["Project.ProjectForView"],
+            serde_json::json!(true)
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_invalid_project_fails_before_deleting_conflicting_absence() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-invalid-project-no-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Only 3 responses are queued: GET calendar, RefreshSelectedDays (with
+        // a conflicting absence row), and GetProjects returning empty. If the
+        // code tried to delete the conflicting absence before resolving the
+        // project, a 4th request would be sent before failing.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, employee_short_id),
+            )]),
+            http_response(r#"{"d":[]}"#, "application/json"),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("missing-project".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("invalid project must fail before deleting conflicting absence");
+
+        assert!(err.message.contains("No project found"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].path,
+            "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn error_wizard_then_calendar_fix_with_project_resolves_once_and_does_not_skip_save() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("fix-wfh-project-single-lookup");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Note: GetProjects is only queued ONCE (request 1) before step 1.
+        // The calendar selection response has a conflicting absence row that
+        // gets deleted, leaving a matching WFH row — yet because a project was
+        // requested, the calendar save is NOT skipped and still posts the
+        // project fields without calling GetProjects a second time.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            // 0: bootstrap for up-front project lookup
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            // 1: GetProjects (only lookup for the entire multi-step fix)
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            // 2: GET error wizard form (with Project picker)
+            http_response(
+                &with_project_picker(
+                    error_wizard_form_html(employee_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+                "text/html; charset=utf-8",
+            ),
+            // 3: POST error wizard clear
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            // 4: GET calendar form
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            // 5: POST RefreshSelectedDays (returns conflicting absence row + Project picker)
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, true, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+            )]),
+            // 6: POST delete conflicting absence
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, false, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+            )]),
+            // 7: POST calendar save with project
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let mut change = change_to_work_from_home(date);
+        change.project = Some("1001".to_string());
+        let preview = provider
+            .fix_day(&missing_report_target(date), &change, WriteMode::Execute)
+            .await
+            .expect("multi-step fix with project");
+
+        assert!(preview.executed);
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        let project_lookups = requests
+            .iter()
+            .filter(|r| r.path == "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects")
+            .count();
+        assert_eq!(
+            project_lookups, 1,
+            "GetProjects must be called exactly once"
+        );
+
+        let save_body = parse_form_body(&requests[7].body);
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00")
+                .map(String::as_str),
+            Some("1001 - alpha")
+        );
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value")
+                .map(String::as_str),
+            Some("1001")
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_rejects_project_when_calendar_row_lacks_picker_before_deleting_conflict() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-missing-picker-no-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Calendar selection HTML has NO Project picker input and HAS a conflicting absence row.
+        // Only 3 responses are queued (GET calendar, RefreshSelectedDays, GetProjects):
+        // submit_day must fail BEFORE sending any delete request.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, employee_short_id),
+            )]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("missing project picker must fail before conflict deletion");
+
+        assert!(err.message.contains("does not expose a Project picker"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3, "no delete or save POST may be sent");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn error_wizard_rejects_project_before_first_write_when_picker_is_absent() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("wizard-missing-picker-no-write");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Error wizard HTML has NO Project picker. Only 3 responses are queued
+        // (bootstrap, GetProjects, GET error wizard): must reject before any POST.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            http_response(
+                &error_wizard_form_html(employee_id),
+                "text/html; charset=utf-8",
+            ),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let mut change = change_to_work_from_home(date);
+        change.project = Some("1001".to_string());
+        let err = provider
+            .fix_day(&missing_report_target(date), &change, WriteMode::Execute)
+            .await
+            .expect_err("error wizard without Project picker must reject before first write");
+
+        assert!(err.message.contains("does not expose a Project picker"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "must not submit wizard POST when picker is absent"
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_reloads_grid_when_delete_returns_minimal_delta() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-minimal-delete-delta");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            // 0: GET calendar
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            // 1: RefreshSelectedDays (has conflicting absence + Project picker)
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, true, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+            )]),
+            // 2: GetProjects
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            // 3: DELETE_ROW returns valid minimal delta (only script + hiddenField, NO grid)
+            async_delta_response(&[
+                ("hiddenField", "__VIEWSTATE", "post-delete-viewstate"),
+                ("scriptStartupBlock", "ScriptContentNoTags", ""),
+            ]),
+            // 4: Automatic reload GET calendar
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            // 5: Automatic reload RefreshSelectedDays (conflict gone, Project picker present)
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, false, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+            )]),
+            // 6: bootstrap for save
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            // 7: Final calendar save POST
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let preview = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect("minimal delete delta must reload grid and succeed");
+
+        assert!(preview.executed);
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        let save_body = parse_form_body(&requests[7].body);
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00")
+                .map(String::as_str),
+            Some("1001 - alpha")
+        );
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value")
+                .map(String::as_str),
+            Some("1001")
+        );
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_returns_delete_receipt_when_post_delete_reload_lacks_picker() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-delete-receipt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &with_project_picker(
+                    calendar_selection_html(employee_id, date, true, employee_short_id),
+                    employee_id,
+                    date,
+                    "row_0_0",
+                ),
+            )]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            // DELETE_ROW succeeds with minimal delta
+            async_delta_response(&[
+                ("hiddenField", "__VIEWSTATE", "post-delete-viewstate"),
+                ("scriptStartupBlock", "ScriptContentNoTags", ""),
+            ]),
+            // Reloaded grid has NO Project picker -> post-delete validation must fail WITH receipt
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, false, employee_short_id),
+            )]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("missing picker after reload must fail with delete receipt");
+
+        assert!(
+            err.message
+                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
+            "error must include committed deletion receipt: {}",
+            err.message
+        );
+        assert!(err.message.contains("does not expose a Project picker"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 6, "must not send final save POST");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_rejects_mismatched_dom_and_server_row_type_without_writing() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-mismatched-row-type");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // DOM row0 has selected symbol "0" (work day), while RowData reports
+        // symbol "120" (mismatch!). Only 3 responses queued -> zero writes allowed.
+        let mismatched_html = with_project_picker(
+            calendar_selection_html(employee_id, date, false, employee_short_id)
+                .replace(r#"\"First\":\"0\""#, r#"\"First\":\"120\""#),
+            employee_id,
+            date,
+            "row_0_0",
+        );
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &mismatched_html)]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("mismatched DOM/server row type must reject before writing");
+
+        assert!(
+            err.message
+                .contains("Could not verify existing attendance rows"),
+            "unexpected error: {}",
+            err.message
+        );
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3, "no delete or save write may be sent");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn calendar_selection_two_conflicts_html(
+        employee_id: &str,
+        date: Date,
+        employee_short_id: u32,
+        second_symbol: &str,
+    ) -> String {
+        let row0 = calendar_row0(employee_id);
+        let row1 = conflict_calendar_row(employee_id);
+        let row2 = format!(
+            r#"
+            <tr id="ctl00_mp_RG_Days_{employee_id}_2026_04_EmployeeReports_row_0_2">
+                <td>
+                    <select name="ctl00$mp$RG_Days_{employee_id}_2026_04$cellOf_Symbol.SymbolId_EmployeeReports_row_0_2$Symbol.SymbolId_EmployeeReports_row_0_2">
+                        <option value="0">work day</option>
+                        <option selected="selected" value="{second_symbol}" isabsencesymbol="true">absence</option>
+                    </select>
+                </td>
+            </tr>
+            "#
+        );
+        let row_data = vec![
+            work_day_row_data("existing-work-day", employee_short_id),
+            conflict_absence_row_data("conflict-1", employee_short_id),
+            serde_json::json!({
+                "ID": "conflict-2",
+                "IsRange": false,
+                "EmployeeId": employee_short_id,
+                "ReportDate": "/Date(1775768400000)/",
+                "IsReportDeleted": false,
+                "Symbol": { "First": second_symbol, "Second": "absence" }
+            }),
+        ];
+        let row_data_script = row_data_script(date, &row_data);
+        with_project_picker(
+            format!(
+                r#"
+                <html><body>
+                    <form id="aspnetForm">
+                        {}
+                        {}
+                        {}
+                        {}
+                        {}
+                        {}
+                        {}
+                        <table><tbody>{row0}{row1}{row2}</tbody></table>
+                        {row_data_script}
+                    </form>
+                </body></html>
+                "#,
+                input_field("__VIEWSTATE", "calendar-selection-viewstate"),
+                input_field("__VIEWSTATEGENERATOR", "calendar-selection-generator"),
+                input_field("H-XSRF-Token", "calendar-selection-xsrf"),
+                input_field("ctl00$mp$Strip$hCurrentItemId", employee_id),
+                input_field("ctl00$mp$currentMonth", "01/04/2026"),
+                input_field("ctl00$mp$scriptBox", ""),
+                input_field("Time", "09:00"),
+            ),
+            employee_id,
+            date,
+            "row_0_0",
+        )
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_preserves_first_delete_receipt_when_second_delete_fails() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-two-conflicts-second-refused");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let initial_html =
+            calendar_selection_two_conflicts_html(employee_id, date, employee_short_id, "483");
+        let after_first_delete = with_project_picker(
+            calendar_selection_html(employee_id, date, true, employee_short_id)
+                .replace("481", "483")
+                .replace("conflict-vacation", "conflict-2"),
+            employee_id,
+            date,
+            "row_0_0",
+        );
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &initial_html)]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            // First delete succeeds, leaving second conflict
+            async_delta_response(&[("updatePanel", "calendarGrid", &after_first_delete)]),
+            // Second delete refused by server
+            async_delta_response(&[("pageRedirect", "", "/Hilannetv2/error.aspx")]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("second delete refusal must preserve first delete receipt");
+
+        assert!(
+            err.message
+                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
+            "error must include confirmed first delete receipt: {}",
+            err.message
+        );
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_revalidates_refreshed_form_before_second_delete() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-unverified-before-second-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let initial_html =
+            calendar_selection_two_conflicts_html(employee_id, date, employee_short_id, "483");
+        // Refreshed form after first delete has mismatched DOM vs RowData symbol
+        // so `reports_verified` is false -> must stop BEFORE sending second delete!
+        let unverified_after_first = with_project_picker(
+            calendar_selection_html(employee_id, date, true, employee_short_id)
+                .replace(r#"\"First\":\"481\""#, r#"\"First\":\"999\""#),
+            employee_id,
+            date,
+            "row_0_0",
+        );
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &initial_html)]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            // First delete returns unverified refreshed grid -> only 4 requests total!
+            async_delta_response(&[("updatePanel", "calendarGrid", &unverified_after_first)]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("unverified refreshed grid must stop before second delete");
+
+        assert!(
+            err.message
+                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
+            "error must include committed first delete receipt: {}",
+            err.message
+        );
+        assert!(err
+            .message
+            .contains("Could not verify existing attendance rows"));
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 4, "second delete must NOT be sent");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_rejects_ambiguous_same_symbol_rows_without_writing() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-ambiguous-same-symbol");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        // Two distinct server absence rows share symbol "481" -> ambiguous binding
+        // must be rejected BEFORE any delete or save write.
+        let ambiguous_html =
+            calendar_selection_two_conflicts_html(employee_id, date, employee_short_id, "481");
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &ambiguous_html)]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("ambiguous same-symbol rows must reject before writing");
+
+        assert!(
+            err.message
+                .contains("Could not verify existing attendance rows"),
+            "unexpected error: {}",
+            err.message
+        );
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3, "zero writes allowed on ambiguous rows");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_with_project_stops_when_delete_response_still_shows_deleted_object() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-unchanged-grid-after-delete");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let unchanged_grid = with_project_picker(
+            calendar_selection_html(employee_id, date, true, employee_short_id),
+            employee_id,
+            date,
+            "row_0_0",
+        );
+
+        // Accepted DELETE_ROW returns an unchanged verified grid still showing
+        // `conflict-vacation` -> must stop with partial receipt + outcome unknown,
+        // with exactly 1 delete attempt and NO follow-up delete or save.
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unchanged_grid)]),
+            http_response(
+                r#"{"d":[{"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null}]}"#,
+                "application/json",
+            ),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unchanged_grid)]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: Some("1001".to_string()),
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("unchanged grid after accepted delete must stop with uncertain outcome");
+
+        assert_eq!(err.code, "attendance_submit_outcome_unknown");
+        assert!(
+            err.message
+                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
+            "error must carry partial delete receipt: {}",
+            err.message
+        );
+        assert!(err.message.contains("conflict-vacation"));
+
+        let requests = recorded.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "must execute exactly 1 delete attempt and no follow-up delete or save"
+        );
 
         drop(requests);
         handle.join().unwrap();

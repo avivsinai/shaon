@@ -103,6 +103,8 @@ Key form fields (full set scraped dynamically at runtime — do not hardcode):
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_ManualExit_EmployeeReports_row_0_0$ManualExit_EmployeeReports_row_0_0` | Exit time | `18:00` |
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_Comment_EmployeeReports_row_0_0$Comment_EmployeeReports_row_0_0` | Comment | `` |
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_Symbol.SymbolId_EmployeeReports_row_0_0$Symbol.SymbolId_EmployeeReports_row_0_0` | Attendance type code | `120` (WFH) |
+| `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00` | Project display text (on tenants with project reporting) | `1001 - alpha` |
+| `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value` | Dynamically-created hidden project ID (when setting a project; also add `"Project.ProjectForView":true` to `DirtyFields`) | `1001` |
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_CompletionToStandard_EmployeeReports_row_0_0$CompletionToStandard_EmployeeReports_row_0_0` | Auto-fill to standard hours | `on` |
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$btnSave` | Submit button | `שמירה` |
 
@@ -184,6 +186,7 @@ H-XSRF-Token is present as a hidden field on .aspx pages but currently always em
 | `HHomeTasksApiapi.asmx/GetTasksInitialCount` | Error/task count on home page |
 | `HHomeTasksApiapi.asmx/GetTasksCount` | Detailed task count |
 | `HHomeTasksApiapi.asmx/GetReminderCount` | Reminder count |
+| `HUtilService.asmx/GetProjects` | Project picker autocomplete (`{"prefixText": "...", "count": 20, "opName": "", "parameters": "1,{YYYY}-{M}-{D},{userId}"}`) |
 
 ### GetAppInitialData Response (key fields):
 ```json

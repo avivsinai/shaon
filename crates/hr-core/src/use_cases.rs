@@ -58,6 +58,7 @@ pub struct ResolvedAttendanceType {
 pub struct FillRangeOptions {
     pub attendance_type_code: Option<String>,
     pub hours: Option<(String, String)>,
+    pub project: Option<String>,
     pub include_weekends: bool,
     pub mode: WriteMode,
 }
@@ -67,6 +68,7 @@ pub struct AutoFillOptions {
     pub type_code: Option<String>,
     pub type_display: String,
     pub hours: Option<(String, String)>,
+    pub project: Option<String>,
     pub include_weekends: bool,
     pub mode: WriteMode,
     pub max_days: u32,
@@ -78,6 +80,8 @@ pub struct AutoFillDayResult {
     pub date: String,
     pub attendance_type: String,
     pub hours: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub status: String,
     pub error: Option<String>,
 }
@@ -190,6 +194,47 @@ pub async fn build_overview<P: AttendanceProvider>(
     })
 }
 
+/// Preflight every candidate day with `DryRun` and pin one canonical `project_id`
+/// before any `Execute` write. Returns `(effective_project, exact_id_only)`.
+async fn preflight_and_pin_project<P: AttendanceProvider>(
+    provider: &mut P,
+    candidates: &[(Date, AttendanceChange)],
+    requested_project: &str,
+) -> Result<(String, bool), ProviderError> {
+    let mut pinned_id: Option<String> = None;
+    for (date, base_change) in candidates {
+        let mut preflight_change = base_change.clone();
+        if let Some(id) = &pinned_id {
+            preflight_change.project = Some(id.clone());
+            preflight_change.project_exact_id = true;
+        }
+        let preview = provider
+            .submit_day(&preflight_change, WriteMode::DryRun)
+            .await?;
+        if let Some(resolved_id) = preview.debug_field("project_id") {
+            match &pinned_id {
+                None => pinned_id = Some(resolved_id.to_string()),
+                Some(existing) if existing != resolved_id => {
+                    return Err(ProviderError::new(
+                        "ambiguous_range_project",
+                        format!(
+                            "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                            resolved_id,
+                            date.strftime("%Y-%m-%d"),
+                            existing,
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    match pinned_id {
+        Some(id) => Ok((id, true)),
+        None => Ok((requested_project.to_string(), false)),
+    }
+}
+
 pub async fn fill_range<P: AttendanceProvider>(
     provider: &mut P,
     from: Date,
@@ -210,15 +255,115 @@ pub async fn fill_range<P: AttendanceProvider>(
         ));
     }
 
-    let mut previews = Vec::new();
-    for current in from.series(1.day()).take_while(|date| *date <= to) {
-        if options.include_weekends || !crate::is_weekend(current) {
+    let dates: Vec<Date> = from
+        .series(1.day())
+        .take_while(|date| *date <= to)
+        .filter(|current| options.include_weekends || !crate::is_weekend(*current))
+        .collect();
+
+    if matches!(options.mode, WriteMode::DryRun) && options.project.is_some() {
+        let mut previews = Vec::new();
+        let mut pinned_id: Option<String> = None;
+        for current in dates {
+            let (project, exact) = match &pinned_id {
+                Some(id) => (Some(id.clone()), true),
+                None => (options.project.clone(), false),
+            };
             let change = fill_change(
                 current,
                 options.attendance_type_code.clone(),
                 options.hours.clone(),
+                project,
+                exact,
             );
-            previews.push(provider.submit_day(&change, options.mode).await?);
+            let preview = provider.submit_day(&change, WriteMode::DryRun).await?;
+            if let Some(resolved_id) = preview.debug_field("project_id") {
+                match &pinned_id {
+                    None => pinned_id = Some(resolved_id.to_string()),
+                    Some(existing) if existing != resolved_id => {
+                        return Err(ProviderError::new(
+                            "ambiguous_range_project",
+                            format!(
+                                "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                                resolved_id,
+                                current.strftime("%Y-%m-%d"),
+                                existing,
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            previews.push(preview);
+        }
+        return Ok(previews);
+    }
+
+    let (effective_project, exact_id_only) = match (options.mode, options.project.as_deref()) {
+        (WriteMode::Execute, Some(requested)) => {
+            let candidates: Vec<(Date, AttendanceChange)> = dates
+                .iter()
+                .map(|date| {
+                    (
+                        *date,
+                        fill_change(
+                            *date,
+                            options.attendance_type_code.clone(),
+                            options.hours.clone(),
+                            Some(requested.to_string()),
+                            false,
+                        ),
+                    )
+                })
+                .collect();
+            let (pinned, exact) =
+                preflight_and_pin_project(provider, &candidates, requested).await?;
+            (Some(pinned), exact)
+        }
+        _ => (options.project.clone(), false),
+    };
+
+    let mut previews = Vec::new();
+    let mut committed_days = Vec::new();
+    for current in dates {
+        let change = fill_change(
+            current,
+            options.attendance_type_code.clone(),
+            options.hours.clone(),
+            effective_project.clone(),
+            exact_id_only,
+        );
+        match provider.submit_day(&change, options.mode).await {
+            Ok(preview) => {
+                if matches!(options.mode, WriteMode::Execute) {
+                    committed_days.push(current.strftime("%Y-%m-%d").to_string());
+                }
+                previews.push(preview);
+            }
+            Err(err)
+                if matches!(options.mode, WriteMode::Execute) && !committed_days.is_empty() =>
+            {
+                let failed_date = current.strftime("%Y-%m-%d").to_string();
+                return Err(ProviderError::new(
+                    err.code.clone(),
+                    format!(
+                        "{} (already committed {} day(s): {}; failed on {})",
+                        err.message,
+                        committed_days.len(),
+                        committed_days.join(", "),
+                        failed_date
+                    ),
+                )
+                .retryable(err.retryable)
+                .with_details(serde_json::json!({
+                    "completed_days": committed_days,
+                    "failed_date": failed_date,
+                    "source_code": err.code,
+                    "source_message": err.message,
+                    "source_details": err.details,
+                })));
+            }
+            Err(err) => return Err(err),
         }
     }
 
@@ -230,6 +375,7 @@ pub async fn fix_day<P: AttendanceProvider>(
     target: &FixTarget,
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
+    project: Option<String>,
     mode: WriteMode,
 ) -> Result<WritePreview, ProviderError> {
     if attendance_type_code.is_none() && hours.is_none() {
@@ -251,6 +397,8 @@ pub async fn fix_day<P: AttendanceProvider>(
         entry_time,
         exit_time,
         comment: None,
+        project,
+        project_exact_id: false,
         clear_entry,
         clear_exit,
         clear_comment: false,
@@ -326,21 +474,71 @@ pub async fn auto_fill<P: AttendanceProvider>(
         ));
     }
 
+    let (pinned_project, exact_id_only) = match (options.mode, options.project.as_deref()) {
+        (WriteMode::Execute, Some(requested)) => {
+            let preflight_candidates: Vec<(Date, AttendanceChange)> = candidates
+                .iter()
+                .map(|(_, change)| (change.date, change.clone()))
+                .collect();
+            let (pinned, exact) =
+                preflight_and_pin_project(provider, &preflight_candidates, requested).await?;
+            (Some(pinned), exact)
+        }
+        _ => (options.project.clone(), false),
+    };
+
     let mut filled = Vec::new();
-    for (date, change) in &candidates {
-        let (status, error) = if matches!(options.mode, WriteMode::Execute) {
-            match provider.submit_day(change, WriteMode::Execute).await {
-                Ok(_) => ("success".to_string(), None),
-                Err(err) => ("failed".to_string(), Some(err.to_string())),
+    let mut dry_run_pinned_id: Option<String> = None;
+    for (date, base_change) in &candidates {
+        let mut change = base_change.clone();
+        if exact_id_only {
+            change.project = pinned_project.clone();
+            change.project_exact_id = true;
+        } else if matches!(options.mode, WriteMode::DryRun) {
+            if let Some(id) = &dry_run_pinned_id {
+                change.project = Some(id.clone());
+                change.project_exact_id = true;
             }
+        }
+        let (status, error, resolved_project) = if matches!(options.mode, WriteMode::Execute) {
+            match provider.submit_day(&change, WriteMode::Execute).await {
+                Ok(preview) => (
+                    "success".to_string(),
+                    None,
+                    preview
+                        .debug_field("project")
+                        .map(str::to_string)
+                        .or_else(|| options.project.clone()),
+                ),
+                Err(err) => (
+                    "failed".to_string(),
+                    Some(err.to_string()),
+                    options.project.clone(),
+                ),
+            }
+        } else if options.project.is_some() {
+            // Validate project resolution during dry-run preview, pinning the
+            // first day's project ID so preview matches `--execute` behavior.
+            let preview = provider.submit_day(&change, WriteMode::DryRun).await?;
+            if let Some(resolved_id) = preview.debug_field("project_id") {
+                if dry_run_pinned_id.is_none() {
+                    dry_run_pinned_id = Some(resolved_id.to_string());
+                }
+            }
+            let resolved = preview
+                .debug_field("project")
+                .map(str::to_string)
+                .or_else(|| options.project.clone());
+            ("would_fill".to_string(), None, resolved)
         } else {
-            ("would_fill".to_string(), None)
+            ("would_fill".to_string(), None, None)
         };
 
         filled.push(AutoFillDayResult {
             date: date.clone(),
             attendance_type: options.type_display.clone(),
             hours: hours_display.clone(),
+            project: resolved_project,
             status,
             error,
         });
@@ -489,6 +687,11 @@ pub fn print_auto_fill(result: &AutoFillResult) {
             .as_deref()
             .map(|hours| format!(" {hours}"))
             .unwrap_or_default();
+        let project_part = day
+            .project
+            .as_deref()
+            .map(|project| format!(" (project: {project})"))
+            .unwrap_or_default();
         let status_part = match day.status.as_str() {
             "would_fill" => " [would fill]".to_string(),
             "success" => " [filled]".to_string(),
@@ -499,8 +702,8 @@ pub fn print_auto_fill(result: &AutoFillResult) {
             other => format!(" [{other}]"),
         };
         println!(
-            "  {} \u{2014} {}{}{}",
-            day.date, day.attendance_type, hours_part, status_part
+            "  {} \u{2014} {}{}{}{}",
+            day.date, day.attendance_type, hours_part, project_part, status_part
         );
     }
 
@@ -522,11 +725,18 @@ pub fn print_auto_fill(result: &AutoFillResult) {
 
     println!();
     if result.mode == "dry_run" {
-        println!(
-            "Summary: {} days to fill, {} skipped",
-            result.summary.total_candidates, result.summary.skipped,
-        );
-        println!("Run with --execute to submit.");
+        if result.summary.failed > 0 {
+            println!(
+                "Summary: {} days ready, {} failed, {} skipped",
+                result.summary.filled, result.summary.failed, result.summary.skipped,
+            );
+        } else {
+            println!(
+                "Summary: {} days to fill, {} skipped",
+                result.summary.total_candidates, result.summary.skipped,
+            );
+            println!("Run with --execute to submit.");
+        }
     } else {
         println!(
             "Summary: {} filled, {} failed, {} skipped",
@@ -787,6 +997,8 @@ fn fill_change(
     date: Date,
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
+    project: Option<String>,
+    project_exact_id: bool,
 ) -> AttendanceChange {
     let (entry_time, exit_time, clear_entry, clear_exit) = match hours {
         Some((entry, exit)) => (Some(entry), Some(exit), false, false),
@@ -800,6 +1012,8 @@ fn fill_change(
         entry_time,
         exit_time,
         comment: None,
+        project,
+        project_exact_id,
         clear_entry,
         clear_exit,
         clear_comment: true,
@@ -819,6 +1033,8 @@ fn auto_fill_change(date: Date, options: &AutoFillOptions) -> AttendanceChange {
         entry_time,
         exit_time,
         comment: None,
+        project: options.project.clone(),
+        project_exact_id: false,
         clear_entry,
         clear_exit,
         clear_comment: true,

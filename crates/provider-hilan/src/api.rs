@@ -279,6 +279,167 @@ pub async fn get_error_tasks(client: &mut HilanClient) -> Result<Vec<ErrorTask>>
     parse_error_tasks(&text).context("parse JSON from HHomeTasksApiapi/GetData")
 }
 
+/// A project entry returned by Hilanet's `HUtilService.asmx/GetProjects` endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectItem {
+    #[serde(rename = "Id")]
+    pub id: String,
+    #[serde(rename = "Name")]
+    pub name: String,
+}
+
+/// Search available projects for an employee on a given report date.
+///
+/// Calls `HUtilService.asmx/GetProjects`.
+pub async fn search_projects(
+    client: &mut HilanClient,
+    date: Date,
+    user_id: &str,
+    query: &str,
+    count: usize,
+) -> Result<Vec<ProjectItem>> {
+    let payload = serde_json::json!({
+        "prefixText": query.trim(),
+        "count": count,
+        "opName": "",
+        "parameters": format!("1,{}-{}-{},{}", date.year(), date.month(), date.day(), user_id),
+    });
+    let text = client
+        .asmx_call_with_body("HUtilService", "GetProjects", &payload.to_string())
+        .await
+        .context("search_projects")?;
+    parse_projects(&text).context("parse JSON from HUtilService/GetProjects")
+}
+
+const PROJECT_SEARCH_LIMIT: usize = 20;
+
+/// Resolve a user-provided project code or name to a single [`ProjectItem`].
+/// When `exact_id_only` is true, only an exact project ID match is accepted.
+pub async fn resolve_project(
+    client: &mut HilanClient,
+    date: Date,
+    user_id: &str,
+    requested: &str,
+    exact_id_only: bool,
+) -> Result<ProjectItem> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("project cannot be empty");
+    }
+    let items = search_projects(client, date, user_id, trimmed, PROJECT_SEARCH_LIMIT).await?;
+    select_project(trimmed, &items, PROJECT_SEARCH_LIMIT, exact_id_only)
+}
+
+fn parse_projects(text: &str) -> Result<Vec<ProjectItem>> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).context("parse GetProjects JSON response")?;
+    if let Some(obj) = value.as_object() {
+        if let Some(d) = obj.get("d") {
+            if d.is_null() {
+                return Ok(Vec::new());
+            }
+            return serde_json::from_value::<Vec<ProjectItem>>(d.clone())
+                .context("deserialize GetProjects 'd' array");
+        }
+        anyhow::bail!("unexpected GetProjects JSON object without 'd' field");
+    }
+    serde_json::from_value::<Vec<ProjectItem>>(value).context("deserialize GetProjects list")
+}
+
+fn distinct_project_ids<'a>(matches: &[&'a ProjectItem]) -> Vec<&'a str> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for item in matches {
+        if seen.insert(item.id.to_ascii_lowercase()) {
+            ids.push(item.id.as_str());
+        }
+    }
+    ids
+}
+
+fn select_project(
+    requested: &str,
+    items: &[ProjectItem],
+    page_limit: usize,
+    exact_id_only: bool,
+) -> Result<ProjectItem> {
+    let needle = requested.trim();
+    let may_be_truncated = items.len() >= page_limit;
+
+    // 1. Exact project ID match is unambiguous regardless of autocomplete truncation.
+    let exact_id_matches: Vec<&ProjectItem> = items
+        .iter()
+        .filter(|p| p.id.eq_ignore_ascii_case(needle))
+        .collect();
+    let exact_id_distinct = distinct_project_ids(&exact_id_matches);
+    if exact_id_distinct.len() == 1 {
+        return Ok(exact_id_matches[0].clone());
+    }
+
+    if exact_id_only {
+        anyhow::bail!("Pinned project ID '{needle}' was not returned by Hilanet.");
+    }
+
+    // 2. Exact full display name match: reject multiple distinct IDs, and reject
+    //    if the autocomplete response hit its cap (cannot prove no duplicate exists).
+    let exact_name_matches: Vec<&ProjectItem> = items
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(needle))
+        .collect();
+    if !exact_name_matches.is_empty() {
+        let distinct = distinct_project_ids(&exact_name_matches);
+        if distinct.len() > 1 {
+            anyhow::bail!(
+                "Multiple projects share the exact name '{needle}' (IDs: {}). Pass the exact project ID.",
+                distinct.join(", ")
+            );
+        }
+        if may_be_truncated {
+            anyhow::bail!(
+                "Autocomplete response reached the limit of {page_limit} results, so project name '{needle}' cannot be verified as unique. Pass the exact project ID ({}).",
+                exact_name_matches[0].id
+            );
+        }
+        return Ok(exact_name_matches[0].clone());
+    }
+
+    // 3. Unique exact suffix match after " - ": requires an uncapped response
+    //    and a single distinct ID.
+    let suffix_matches: Vec<&ProjectItem> = items
+        .iter()
+        .filter(|p| {
+            p.name
+                .split_once(" - ")
+                .is_some_and(|(_, label)| label.trim().eq_ignore_ascii_case(needle))
+        })
+        .collect();
+    if !suffix_matches.is_empty() {
+        let distinct = distinct_project_ids(&suffix_matches);
+        if distinct.len() > 1 {
+            anyhow::bail!(
+                "Multiple projects match '{needle}' (IDs: {}). Pass the exact project ID.",
+                distinct.join(", ")
+            );
+        }
+        if may_be_truncated {
+            anyhow::bail!(
+                "Autocomplete response reached the limit of {page_limit} results, so project suffix '{needle}' cannot be verified as unique. Pass the exact project ID ({}).",
+                suffix_matches[0].id
+            );
+        }
+        return Ok(suffix_matches[0].clone());
+    }
+
+    if items.is_empty() {
+        anyhow::bail!("No project found matching '{needle}'.");
+    }
+    let choices: Vec<&str> = items.iter().take(5).map(|p| p.name.as_str()).collect();
+    anyhow::bail!(
+        "No exact project match for '{needle}'. Suggestions: {}. Pass an exact project ID or name.",
+        choices.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +533,81 @@ mod tests {
         assert_eq!(tasks[1].date, Date::new(2026, 4, 6).unwrap());
         assert_eq!(tasks[1].report_id, "00000000-0000-0000-0000-000000000000");
         assert_eq!(tasks[1].error_type, "63");
+    }
+
+    #[test]
+    fn parse_and_select_project_resolves_id_name_and_unique_suffix() {
+        let raw = r#"{"d":[
+            {"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1001","Name":"1001 - alpha","AdditionalParameters":null},
+            {"__type":"Hilan.HilanNet.Common.ViewModels.Common.HIdNamePair","Id":"1002","Name":"1002 - alpha ops","AdditionalParameters":null}
+        ]}"#;
+        let items = parse_projects(raw).expect("parse wrapped GetProjects response");
+        assert_eq!(items.len(), 2);
+
+        assert_eq!(
+            select_project("1001", &items, 20, false).unwrap().id,
+            "1001"
+        );
+        assert_eq!(
+            select_project("1002 - ALPHA OPS", &items, 20, false)
+                .unwrap()
+                .id,
+            "1002"
+        );
+        assert_eq!(
+            select_project("alpha", &items, 20, false).unwrap().id,
+            "1001"
+        );
+
+        let ambig =
+            select_project("alp", &items, 20, false).expect_err("ambiguous prefix must fail");
+        assert!(ambig.to_string().contains("No exact project match"));
+
+        // exact_id_only rejects name/suffix matches even when unique
+        let exact_only_err = select_project("alpha", &items, 20, true)
+            .expect_err("exact_id_only must reject name match");
+        assert!(exact_only_err.to_string().contains("Pinned project ID"));
+        assert_eq!(select_project("1001", &items, 20, true).unwrap().id, "1001");
+
+        // Multiple distinct IDs sharing the exact same display name must fail
+        let dup_name = vec![
+            ProjectItem {
+                id: "2001".to_string(),
+                name: "shared".to_string(),
+            },
+            ProjectItem {
+                id: "2002".to_string(),
+                name: "shared".to_string(),
+            },
+        ];
+        let dup_err = select_project("shared", &dup_name, 20, false)
+            .expect_err("multiple distinct IDs for exact name must fail");
+        assert!(dup_err.to_string().contains("2001"));
+        assert!(dup_err.to_string().contains("2002"));
+
+        // Capped autocomplete response cannot establish suffix or exact-name uniqueness;
+        // exact ID still succeeds.
+        let capped_suffix_err = select_project("alpha", &items, 2, false)
+            .expect_err("capped response must reject suffix match");
+        assert!(capped_suffix_err.to_string().contains("reached the limit"));
+        let capped_name_err = select_project("1002 - ALPHA OPS", &items, 2, false)
+            .expect_err("capped response must reject exact-name match");
+        assert!(capped_name_err.to_string().contains("reached the limit"));
+        assert_eq!(select_project("1001", &items, 2, false).unwrap().id, "1001");
+
+        // A lone autocomplete result whose ID/name does not exactly match must fail
+        let lone_prefix = vec![ProjectItem {
+            id: "10010".to_string(),
+            name: "10010 - alpha".to_string(),
+        }];
+        let err = select_project("1001", &lone_prefix, 20, false)
+            .expect_err("mistyped code must not silently match lone prefix");
+        assert!(err.to_string().contains("10010 - alpha"));
+
+        assert!(parse_projects(r#"{"d":null}"#).unwrap().is_empty());
+        assert!(parse_projects(r#"{"Message":"error"}"#).is_err());
+
+        let missing = select_project("zzz", &[], 20, false).expect_err("empty list must fail");
+        assert!(missing.to_string().contains("No project found"));
     }
 }

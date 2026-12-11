@@ -221,6 +221,7 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
         FillRangeOptions {
             attendance_type_code: None,
             hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: None,
             include_weekends: false,
             mode: WriteMode::DryRun,
         },
@@ -272,6 +273,7 @@ async fn fix_day_routes_target_and_change_through_provider() {
         &mut provider,
         &target,
         Some("0".to_string()),
+        None,
         None,
         WriteMode::DryRun,
     )
@@ -360,6 +362,7 @@ async fn auto_fill_only_targets_missing_days_and_respects_safety_cap() {
             type_code: Some("0".to_string()),
             type_display: "work day".to_string(),
             hours: None,
+            project: None,
             include_weekends: false,
             mode: WriteMode::DryRun,
             max_days: 10,
@@ -380,6 +383,7 @@ async fn auto_fill_only_targets_missing_days_and_respects_safety_cap() {
             type_code: Some("0".to_string()),
             type_display: "work day".to_string(),
             hours: None,
+            project: None,
             include_weekends: false,
             mode: WriteMode::Execute,
             max_days: 0,
@@ -390,4 +394,269 @@ async fn auto_fill_only_targets_missing_days_and_respects_safety_cap() {
     .expect_err("safety cap");
 
     assert_eq!(err.code, "auto_fill_limit_exceeded");
+}
+
+#[tokio::test]
+async fn auto_fill_dry_run_with_project_validates_and_fails_fast() {
+    struct ProjectDryRunProvider {
+        calendar: MonthCalendar,
+        calls: usize,
+        fail_message: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl AttendanceProvider for ProjectDryRunProvider {
+        async fn identity(&mut self) -> Result<shaon::core::UserIdentity, ProviderError> {
+            unreachable!()
+        }
+        async fn month_calendar(&mut self, _month: Date) -> Result<MonthCalendar, ProviderError> {
+            Ok(self.calendar.clone())
+        }
+        async fn attendance_types(&mut self) -> Result<Vec<AttendanceType>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn fix_targets(&mut self, _month: Date) -> Result<Vec<FixTarget>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn submit_day(
+            &mut self,
+            change: &AttendanceChange,
+            mode: WriteMode,
+        ) -> Result<WritePreview, ProviderError> {
+            self.calls += 1;
+            if let Some(msg) = &self.fail_message {
+                return Err(ProviderError::new("attendance_submit_failed", msg.clone()));
+            }
+            let preview: WritePreview = toml::from_str(
+                "executed = false\nsummary = 'dry run'\n[provider_debug]\nproject = '1001 - alpha'\n",
+            )
+            .expect("parse preview");
+            Ok(WritePreview {
+                executed: matches!(mode, WriteMode::Execute),
+                summary: format!("dry run {}", change.date),
+                provider_debug: preview.provider_debug,
+            })
+        }
+        async fn fix_day(
+            &mut self,
+            _target: &FixTarget,
+            _change: &AttendanceChange,
+            _mode: WriteMode,
+        ) -> Result<WritePreview, ProviderError> {
+            unreachable!()
+        }
+    }
+
+    let calendar = MonthCalendar {
+        month: Date::new(2026, 4, 1).unwrap(),
+        employee_id: "e-4".to_string(),
+        days: vec![
+            shaon::core::CalendarDay {
+                date: Date::new(2026, 4, 5).unwrap(),
+                day_name: "Sun".to_string(),
+                has_error: false,
+                error_message: None,
+                entry_time: None,
+                exit_time: None,
+                attendance_type: None,
+                total_hours: None,
+                source: shaon::core::AttendanceSource::Unreported,
+            },
+            shaon::core::CalendarDay {
+                date: Date::new(2026, 4, 6).unwrap(),
+                day_name: "Mon".to_string(),
+                has_error: false,
+                error_message: None,
+                entry_time: None,
+                exit_time: None,
+                attendance_type: None,
+                total_hours: None,
+                source: shaon::core::AttendanceSource::Unreported,
+            },
+        ],
+    };
+
+    // Success case: resolves project name into AutoFillDayResult
+    let mut ok_provider = ProjectDryRunProvider {
+        calendar: calendar.clone(),
+        calls: 0,
+        fail_message: None,
+    };
+    let result = auto_fill(
+        &mut ok_provider,
+        &calendar,
+        AutoFillOptions {
+            type_code: Some("120".to_string()),
+            type_display: "work from home".to_string(),
+            hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: Some("alpha".to_string()),
+            include_weekends: false,
+            mode: WriteMode::DryRun,
+            max_days: 10,
+            today: Date::new(2026, 4, 10).unwrap(),
+        },
+    )
+    .await
+    .expect("dry run with valid project");
+    assert_eq!(ok_provider.calls, 2);
+    assert_eq!(result.filled[0].project.as_deref(), Some("1001 - alpha"));
+    assert_eq!(result.filled[1].project.as_deref(), Some("1001 - alpha"));
+
+    // Failure case: fails fast on the first day instead of calling submit_day for every day
+    let mut failing_provider = ProjectDryRunProvider {
+        calendar: calendar.clone(),
+        calls: 0,
+        fail_message: Some("No project found matching 'bad'.".to_string()),
+    };
+    let err = auto_fill(
+        &mut failing_provider,
+        &calendar,
+        AutoFillOptions {
+            type_code: Some("120".to_string()),
+            type_display: "work from home".to_string(),
+            hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: Some("bad".to_string()),
+            include_weekends: false,
+            mode: WriteMode::DryRun,
+            max_days: 10,
+            today: Date::new(2026, 4, 10).unwrap(),
+        },
+    )
+    .await
+    .expect_err("dry run with bad project must fail fast");
+    assert_eq!(failing_provider.calls, 1);
+    assert!(err.message.contains("No project found"));
+}
+
+#[tokio::test]
+async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_on_execute_error() {
+    struct RangeProjectProvider {
+        preflight_fail_on: Option<Date>,
+        execute_fail_on: Option<Date>,
+        seen: Vec<(Date, WriteMode, Option<String>)>,
+    }
+
+    #[async_trait::async_trait]
+    impl AttendanceProvider for RangeProjectProvider {
+        async fn identity(&mut self) -> Result<shaon::core::UserIdentity, ProviderError> {
+            unreachable!()
+        }
+        async fn month_calendar(&mut self, _month: Date) -> Result<MonthCalendar, ProviderError> {
+            unreachable!()
+        }
+        async fn attendance_types(&mut self) -> Result<Vec<AttendanceType>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn fix_targets(&mut self, _month: Date) -> Result<Vec<FixTarget>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn submit_day(
+            &mut self,
+            change: &AttendanceChange,
+            mode: WriteMode,
+        ) -> Result<WritePreview, ProviderError> {
+            self.seen.push((change.date, mode, change.project.clone()));
+            if matches!(mode, WriteMode::DryRun) && self.preflight_fail_on == Some(change.date) {
+                return Err(ProviderError::new(
+                    "attendance_submit_failed",
+                    "missing project picker",
+                ));
+            }
+            if matches!(mode, WriteMode::Execute) && self.execute_fail_on == Some(change.date) {
+                return Err(ProviderError::new(
+                    "attendance_submit_failed",
+                    "server rejected second day",
+                ));
+            }
+            let preview: WritePreview = toml::from_str(
+                "executed = false\nsummary = 'ok'\n[provider_debug]\nproject = '1001 - alpha'\nproject_id = '1001'\n",
+            )
+            .expect("parse preview");
+            Ok(WritePreview {
+                executed: matches!(mode, WriteMode::Execute),
+                summary: format!("submit {}", change.date),
+                provider_debug: preview.provider_debug,
+            })
+        }
+        async fn fix_day(
+            &mut self,
+            _target: &FixTarget,
+            _change: &AttendanceChange,
+            _mode: WriteMode,
+        ) -> Result<WritePreview, ProviderError> {
+            unreachable!()
+        }
+    }
+
+    let day1 = Date::new(2026, 4, 5).unwrap();
+    let day2 = Date::new(2026, 4, 6).unwrap();
+
+    // 1. Preflight failure on day 2 aborts before ANY WriteMode::Execute call
+    let mut preflight_fail = RangeProjectProvider {
+        preflight_fail_on: Some(day2),
+        execute_fail_on: None,
+        seen: Vec::new(),
+    };
+    let err = fill_range(
+        &mut preflight_fail,
+        day1,
+        day2,
+        FillRangeOptions {
+            attendance_type_code: Some("120".to_string()),
+            hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: Some("alpha".to_string()),
+            include_weekends: false,
+            mode: WriteMode::Execute,
+        },
+    )
+    .await
+    .expect_err("preflight failure must abort before writes");
+    assert!(err.message.contains("missing project picker"));
+    assert!(
+        preflight_fail
+            .seen
+            .iter()
+            .all(|(_, mode, _)| matches!(mode, WriteMode::DryRun)),
+        "no Execute calls allowed when preflight fails"
+    );
+    // Day 2 preflight already used the pinned canonical ID "1001"
+    assert_eq!(preflight_fail.seen[1].2.as_deref(), Some("1001"));
+
+    // 2. Execute failure on day 2 after day 1 committed reports exact committed_days
+    let mut exec_fail = RangeProjectProvider {
+        preflight_fail_on: None,
+        execute_fail_on: Some(day2),
+        seen: Vec::new(),
+    };
+    let err = fill_range(
+        &mut exec_fail,
+        day1,
+        day2,
+        FillRangeOptions {
+            attendance_type_code: Some("120".to_string()),
+            hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: Some("alpha".to_string()),
+            include_weekends: false,
+            mode: WriteMode::Execute,
+        },
+    )
+    .await
+    .expect_err("mid-range execute failure must report committed days");
+    assert!(err.message.contains("2026-04-05"));
+    assert!(err.message.contains("2026-04-06"));
+    let details = err
+        .details
+        .as_ref()
+        .expect("structured details on mid-range error");
+    assert_eq!(details["completed_days"].as_array().unwrap().len(), 1);
+    assert_eq!(details["completed_days"][0], "2026-04-05");
+    assert_eq!(details["failed_date"], "2026-04-06");
+    // Both execute calls used the pinned canonical ID "1001"
+    let exec_projects: Vec<Option<&str>> = exec_fail
+        .seen
+        .iter()
+        .filter(|(_, mode, _)| matches!(mode, WriteMode::Execute))
+        .map(|(_, _, p)| p.as_deref())
+        .collect();
+    assert_eq!(exec_projects, vec![Some("1001"), Some("1001")]);
 }

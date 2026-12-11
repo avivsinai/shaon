@@ -169,6 +169,8 @@ async fn core_traits_are_usable_from_library_consumers() {
         entry_time: Some("09:00".to_string()),
         exit_time: Some("18:00".to_string()),
         comment: None,
+        project: None,
+        project_exact_id: false,
         clear_entry: false,
         clear_exit: false,
         clear_comment: false,

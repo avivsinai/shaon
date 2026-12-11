@@ -61,7 +61,19 @@ pub struct MonthParam {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ClockParam {
+pub struct ClockInParam {
+    #[schemars(description = "Time in HH:MM format")]
+    pub time: String,
+    #[schemars(description = "Project code or name (for tenants with project reporting)")]
+    pub project: Option<String>,
+    #[schemars(
+        description = "Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
+    )]
+    pub execute: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClockOutParam {
     #[schemars(description = "Time in HH:MM format")]
     pub time: String,
     #[schemars(
@@ -82,6 +94,8 @@ pub struct FillParam {
     pub exit: String,
     #[schemars(description = "Attendance type (e.g. 'regular', 'work from home')")]
     pub r#type: Option<String>,
+    #[schemars(description = "Project code or name (for tenants with project reporting)")]
+    pub project: Option<String>,
     #[schemars(
         description = "Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
@@ -96,6 +110,8 @@ pub struct AutoFillParam {
     pub r#type: Option<String>,
     #[schemars(description = "Hours range in HH:MM-HH:MM format (e.g. '09:00-18:00')")]
     pub hours: Option<String>,
+    #[schemars(description = "Project code or name (for tenants with project reporting)")]
+    pub project: Option<String>,
     #[schemars(description = "Include weekends (Fri/Sat) -- skipped by default")]
     pub include_weekends: Option<bool>,
     #[schemars(description = "Safety cap: max days to fill (default: 10)")]
@@ -120,6 +136,8 @@ pub struct ResolveParam {
     pub r#type: Option<String>,
     #[schemars(description = "Hours range in HH:MM-HH:MM format (e.g. '09:00-18:00')")]
     pub hours: Option<String>,
+    #[schemars(description = "Project code or name (for tenants with project reporting)")]
+    pub project: Option<String>,
     #[schemars(
         description = "Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
@@ -717,7 +735,7 @@ impl ShaonMcpServer {
     #[tool(
         description = "Clock in for today. Defaults to dry-run preview unless execute is true. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_clock_in(&self, Parameters(req): Parameters<ClockParam>) -> String {
+    async fn shaon_clock_in(&self, Parameters(req): Parameters<ClockInParam>) -> String {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let preview = provider
@@ -729,6 +747,8 @@ impl ShaonMcpServer {
                         entry_time: Some(req.time.clone()),
                         exit_time: None,
                         comment: None,
+                        project: req.project.clone(),
+                        project_exact_id: false,
                         clear_entry: false,
                         clear_exit: false,
                         clear_comment: false,
@@ -745,7 +765,7 @@ impl ShaonMcpServer {
     #[tool(
         description = "Clock out for today. Defaults to dry-run preview unless execute is true. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_clock_out(&self, Parameters(req): Parameters<ClockParam>) -> String {
+    async fn shaon_clock_out(&self, Parameters(req): Parameters<ClockOutParam>) -> String {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let preview = provider
@@ -757,6 +777,8 @@ impl ShaonMcpServer {
                         entry_time: None,
                         exit_time: Some(req.time.clone()),
                         comment: None,
+                        project: None,
+                        project_exact_id: false,
                         clear_entry: false,
                         clear_exit: false,
                         clear_comment: false,
@@ -801,6 +823,7 @@ impl ShaonMcpServer {
                         .as_ref()
                         .map(|resolved| resolved.code.clone()),
                     hours: Some((req.entry.clone(), req.exit.clone())),
+                    project: req.project.clone(),
                     include_weekends: false,
                     mode: write_mode(execute),
                 },
@@ -864,6 +887,7 @@ impl ShaonMcpServer {
                         .map(|resolved| resolved.display)
                         .unwrap_or_default(),
                     hours,
+                    project: req.project.clone(),
                     include_weekends,
                     mode: write_mode(execute),
                     max_days,
@@ -904,6 +928,7 @@ impl ShaonMcpServer {
                 &target,
                 type_code,
                 hours,
+                req.project.clone(),
                 write_mode(req.execute.unwrap_or(false)),
             )
             .await
@@ -1263,6 +1288,15 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn clock_in_and_clock_out_schemas_separate_project_field() {
+        let clock_in = serde_json::to_value(schemars::schema_for!(ClockInParam)).unwrap();
+        let clock_out = serde_json::to_value(schemars::schema_for!(ClockOutParam)).unwrap();
+
+        assert!(clock_in["properties"].get("project").is_some());
+        assert!(clock_out["properties"].get("project").is_none());
     }
 
     #[test]

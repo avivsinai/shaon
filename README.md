@@ -189,6 +189,9 @@ shaon attendance report day 2026-04-09 --type "regular" --hours 09:00-18:00
 shaon attendance resolve 2026-04-09 --type "regular" --hours 09:00-18:00
 shaon attendance auto-fill --month 2026-04 --type "work from home" --hours 09:00-18:00
 
+# Optional: pass --project <code-or-name> on tenants with project reporting
+shaon attendance report day 2026-04-09 --type "work from home" --hours 09:00-18:00 --project 1001
+
 # Then execute when the preview looks right
 shaon attendance report day 2026-04-09 --type "regular" --hours 09:00-18:00 --execute
 shaon attendance resolve 2026-04-09 --type "regular" --hours 09:00-18:00 --execute
@@ -236,6 +239,8 @@ Example MCP config with an installed binary:
 ```
 
 From a repo checkout, use `scripts/run.sh serve` instead of `shaon serve`.
+
+On Hilanet tenants with project reporting, `shaon_clock_in`, `shaon_fill`, `shaon_auto_fill`, and `shaon_resolve` accept an optional `project` code or name. When a project name is duplicated or autocomplete results are capped, pass the exact project ID; range operations preflight candidate days and pin a single canonical project ID before writing.
 
 ## Safety
 

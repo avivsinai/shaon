@@ -56,6 +56,7 @@ const FIELD_MANUAL_TOTAL: &str = "ManualTotal_EmployeeReports";
 const FIELD_COMMENT: &str = "Comment_EmployeeReports";
 const FIELD_SYMBOL: &str = "Symbol.SymbolId_EmployeeReports";
 const FIELD_COMPLETION: &str = "CompletionToStandard_EmployeeReports";
+const FIELD_PROJECT: &str = "Project.ProjectForView_EmployeeReports";
 const CONFLICTING_REPORT_MESSAGE_FRAGMENT: &str = "קיים דיווח";
 const CALENDAR_BROWSER_FIELDS: &[&str] = &[
     "DisableTimeout",
@@ -107,6 +108,8 @@ pub(crate) struct CalendarSubmitContext {
     pub employee_id: String,
     pub fields: BTreeMap<String, String>,
     pub reports: Vec<CalendarExistingReport>,
+    pub picker_rows: std::collections::BTreeSet<String>,
+    pub reports_verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +237,8 @@ pub struct AttendanceSubmit {
     pub entry_time: Option<String>,
     pub exit_time: Option<String>,
     pub comment: Option<String>,
+    pub project: Option<String>,
+    pub project_exact_id: bool,
     pub clear_entry: bool,
     pub clear_exit: bool,
     pub clear_comment: bool,
@@ -247,6 +252,10 @@ pub struct SubmitPreview {
     pub button_value: String,
     pub employee_id: String,
     pub payload_display: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_project_id: Option<String>,
     pub executed: bool,
 }
 
@@ -1284,15 +1293,53 @@ pub(crate) async fn submit_day_with_context(
     client: &mut HilanClient,
     submit: &AttendanceSubmit,
     execute: bool,
+    context: CalendarSubmitContext,
+) -> Result<SubmitPreview> {
+    submit_day_with_context_and_project(client, submit, None, execute, context).await
+}
+
+pub(crate) async fn submit_day_with_context_and_project(
+    client: &mut HilanClient,
+    submit: &AttendanceSubmit,
+    pre_resolved_project: Option<&crate::api::ProjectItem>,
+    execute: bool,
     mut context: CalendarSubmitContext,
 ) -> Result<SubmitPreview> {
+    // Resolve any requested project AND validate the target row + project picker
+    // BEFORE deleting conflicting absence rows so a bad project code, ambiguous
+    // row, or missing picker never leaves an absence deleted without submitting
+    // the replacement.
+    let owned_project = match (pre_resolved_project, &submit.project) {
+        (Some(_), _) => None,
+        (None, Some(query)) => Some(
+            crate::api::resolve_project(
+                client,
+                submit.date,
+                &context.employee_id,
+                query,
+                submit.project_exact_id,
+            )
+            .await?,
+        ),
+        (None, None) => None,
+    };
+    let resolved_project = pre_resolved_project.or(owned_project.as_ref());
+
+    validate_calendar_project_target(&context, submit)?;
+
     let mut steps = Vec::new();
-    let mut deleted_conflict = false;
+    let mut deleted_count = 0usize;
 
     if let Some(desired_type_code) = submit.attendance_type_code.as_deref() {
-        let (delete_previews, refreshed_context) =
-            delete_conflicting_absence_reports(client, context, desired_type_code, execute).await?;
-        deleted_conflict = !delete_previews.is_empty();
+        let (delete_previews, refreshed_context) = delete_conflicting_absence_reports(
+            client,
+            context,
+            desired_type_code,
+            submit.project.is_some().then_some(submit),
+            execute,
+        )
+        .await?;
+        deleted_count = delete_previews.len();
         steps.extend(delete_previews.into_iter().map(|preview| {
             (
                 "delete the conflicting calendar row before applying the requested attendance",
@@ -1302,12 +1349,33 @@ pub(crate) async fn submit_day_with_context(
         context = refreshed_context;
     }
 
-    let object_id = calendar_submit_object_id(&context).to_string();
+    let with_delete_receipt = |err: anyhow::Error, count: usize| -> anyhow::Error {
+        if execute && count > 0 {
+            err.context(format!(
+                "partial commit for {}: deleted {} conflicting calendar row(s), then follow-up submit failed",
+                submit.date.strftime("%Y-%m-%d"),
+                count
+            ))
+        } else {
+            err
+        }
+    };
+
+    if execute && deleted_count > 0 {
+        validate_calendar_project_target(&context, submit)
+            .map_err(|err| with_delete_receipt(err, deleted_count))?;
+    }
+
+    let (object_id, row_name) = calendar_submit_target(&context, submit)
+        .map_err(|err| with_delete_receipt(err, deleted_count))?;
+    let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
     let submit_result = replay_submit_with_fields(
         client,
         &context.url,
         submit,
+        resolved_project,
         &object_id,
+        &row_name,
         "שמירה",
         execute,
         context.fields.clone(),
@@ -1323,7 +1391,7 @@ pub(crate) async fn submit_day_with_context(
         )),
         Err(err)
             if execute
-                && !deleted_conflict
+                && deleted_count == 0
                 && is_conflicting_report_error(&err)
                 && submit.attendance_type_code.is_some() =>
         {
@@ -1339,32 +1407,42 @@ pub(crate) async fn submit_day_with_context(
                         submit.date.strftime("%Y-%m-%d")
                     )
                 })?;
+            validate_calendar_project_target(&refreshed_context, submit)?;
             let (delete_previews, refreshed_context) = delete_conflicting_absence_reports(
                 client,
                 refreshed_context,
                 desired_type_code,
+                submit.project.is_some().then_some(submit),
                 execute,
             )
             .await?;
-            if !delete_previews.is_empty() {
+            let retry_deleted = delete_previews.len();
+            if retry_deleted > 0 {
                 steps.extend(delete_previews.into_iter().map(|preview| {
                     (
                         "delete the conflicting calendar row after Hilan rejected the first submit",
                         preview,
                     )
                 }));
-                let object_id = calendar_submit_object_id(&refreshed_context).to_string();
+                validate_calendar_project_target(&refreshed_context, submit)
+                    .map_err(|err| with_delete_receipt(err, retry_deleted))?;
+                let (object_id, row_name) = calendar_submit_target(&refreshed_context, submit)
+                    .map_err(|err| with_delete_receipt(err, retry_deleted))?;
+                let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
                 let preview = replay_submit_with_fields(
                     client,
                     &refreshed_context.url,
                     submit,
+                    resolved_project,
                     &object_id,
+                    &row_name,
                     "שמירה",
                     execute,
                     refreshed_context.fields,
                     SubmitPage::Calendar,
                 )
-                .await?;
+                .await
+                .map_err(|err| with_delete_receipt(err, retry_deleted))?;
                 Ok(compose_submit_preview_steps(
                     preview,
                     &steps,
@@ -1374,18 +1452,141 @@ pub(crate) async fn submit_day_with_context(
                 Err(err)
             }
         }
-        Err(err) => Err(err),
+        Err(err) => Err(with_delete_receipt(err, deleted_count)),
     }
 }
 
-fn calendar_submit_object_id(context: &CalendarSubmitContext) -> &str {
-    // Hilan submits against the first populated row ObjectId in the selected-day grid.
-    context
+fn extract_request_row_name(delete_row_name: &str) -> &str {
+    delete_row_name
+        .rsplit("EmployeeReports_")
+        .next()
+        .filter(|s| s.starts_with("row_"))
+        .unwrap_or("row_0_0")
+}
+
+/// Validate that a calendar page has a uniquely verified target row and exposes
+/// the `Project.ProjectForView` picker on that row in the selected day's own
+/// grid markup, BEFORE deleting any conflicting absence rows.
+pub(crate) fn validate_calendar_project_target(
+    context: &CalendarSubmitContext,
+    submit: &AttendanceSubmit,
+) -> Result<()> {
+    if submit.project.is_none() {
+        return Ok(());
+    }
+    let projected_context = match submit.attendance_type_code.as_deref() {
+        Some(desired_type_code) => {
+            let conflicting_ids: std::collections::BTreeSet<String> =
+                conflicting_absence_reports(context, desired_type_code)
+                    .into_iter()
+                    .map(|r| r.object_id)
+                    .collect();
+            let mut projected = context.clone();
+            projected
+                .reports
+                .retain(|r| !conflicting_ids.contains(&r.object_id));
+            projected
+        }
+        None => context.clone(),
+    };
+    let (_, expected_row) = calendar_submit_target(&projected_context, submit)?;
+    if !context.picker_rows.contains(expected_row) {
+        bail!(
+            "Hilan calendar form for {} does not expose a Project picker on {}; cannot apply --project.",
+            submit.date.strftime("%Y-%m-%d"),
+            expected_row
+        );
+    }
+    Ok(())
+}
+
+fn extract_picker_rows(
+    html: &str,
+    employee_id: &str,
+    date: Date,
+) -> std::collections::BTreeSet<String> {
+    let prefix = day_field_prefix(employee_id, date);
+    let key_prefix = format!("{prefix}$cellOf_{FIELD_PROJECT}_");
+    let mut day_fields = BTreeMap::new();
+    if html.contains("<html") || html.contains("<!DOCTYPE") {
+        day_fields = crate::client::parse_aspx_form_fields(html);
+    } else {
+        let entries = crate::client::parse_aspx_delta(html);
+        for ((entry_type, _), content) in entries {
+            if entry_type == "updatePanel" {
+                day_fields.extend(parse_aspx_fragment_fields(&content));
+            }
+        }
+    }
+    day_fields
+        .keys()
+        .filter_map(|key| {
+            key.strip_prefix(&key_prefix)
+                .and_then(|rest| rest.strip_suffix("$ctl00"))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn calendar_submit_target<'a>(
+    context: &'a CalendarSubmitContext,
+    submit: &AttendanceSubmit,
+) -> Result<(&'a str, &'a str)> {
+    // Preserve the existing row selection unchanged when `--project` is absent.
+    if submit.project.is_none() {
+        let object_id = context
+            .reports
+            .iter()
+            .find(|report| report.object_id != EMPTY_OBJECT_ID)
+            .map(|report| report.object_id.as_str())
+            .unwrap_or(EMPTY_OBJECT_ID);
+        return Ok((object_id, "row_0_0"));
+    }
+
+    if !context.reports_verified {
+        bail!(
+            "Could not verify existing attendance rows for {}; cannot safely apply --project.",
+            submit.date.strftime("%Y-%m-%d")
+        );
+    }
+
+    // In project mode, require a uniquely verified row or a known empty slot.
+    let populated: Vec<&CalendarExistingReport> = context
         .reports
         .iter()
-        .find(|report| report.object_id != EMPTY_OBJECT_ID)
-        .map(|report| report.object_id.as_str())
-        .unwrap_or(EMPTY_OBJECT_ID)
+        .filter(|report| report.object_id != EMPTY_OBJECT_ID)
+        .collect();
+
+    if populated.is_empty() {
+        return Ok((EMPTY_OBJECT_ID, "row_0_0"));
+    }
+
+    if populated.len() == 1 {
+        let report = populated[0];
+        return Ok((
+            report.object_id.as_str(),
+            extract_request_row_name(&report.row_name),
+        ));
+    }
+
+    if let Some(desired) = submit.attendance_type_code.as_deref() {
+        let matching: Vec<&&CalendarExistingReport> = populated
+            .iter()
+            .filter(|report| report.symbol_code.as_deref() == Some(desired))
+            .collect();
+        if matching.len() == 1 {
+            let report = *matching[0];
+            return Ok((
+                report.object_id.as_str(),
+                extract_request_row_name(&report.row_name),
+            ));
+        }
+    }
+
+    bail!(
+        "Multiple attendance rows exist for {}; cannot uniquely identify which row to update with --project.",
+        submit.date.strftime("%Y-%m-%d")
+    )
 }
 
 pub(crate) async fn load_calendar_submit_context(
@@ -1403,7 +1604,9 @@ pub(crate) async fn load_calendar_submit_context(
                 .user_id
         }
     };
-    let reports = parse_calendar_existing_reports(&html, &employee_id, date)?;
+    let (reports, reports_verified) =
+        parse_calendar_existing_reports_checked(&html, &employee_id, date)?;
+    let picker_rows = extract_picker_rows(&html, &employee_id, date);
 
     Ok(CalendarSubmitContext {
         url,
@@ -1411,6 +1614,8 @@ pub(crate) async fn load_calendar_submit_context(
         employee_id,
         fields,
         reports,
+        picker_rows,
+        reports_verified,
     })
 }
 
@@ -1443,7 +1648,7 @@ pub(crate) async fn delete_calendar_report(
     context: &CalendarSubmitContext,
     report: &CalendarExistingReport,
     execute: bool,
-) -> Result<(SubmitPreview, CalendarSubmitContext)> {
+) -> Result<(SubmitPreview, CalendarSubmitContext, bool)> {
     let grid_event_target = format!(
         "{}$reportsGrid",
         day_field_prefix(&context.employee_id, context.date)
@@ -1488,11 +1693,13 @@ pub(crate) async fn delete_calendar_report(
         button_value: grid_event_target.clone(),
         employee_id: context.employee_id.clone(),
         payload_display,
+        resolved_project: None,
+        resolved_project_id: None,
         executed: execute,
     };
 
     if !execute {
-        return Ok((preview, context.clone()));
+        return Ok((preview, context.clone(), false));
     }
 
     let response = client
@@ -1522,8 +1729,13 @@ pub(crate) async fn delete_calendar_report(
         let entries = crate::client::parse_aspx_delta(&response);
         merge_delta_fields(&replay_fields, &entries)
     };
-    let reports = parse_calendar_existing_reports(&response, &context.employee_id, context.date)
-        .unwrap_or_default();
+    let response_has_grid = response.contains(&grid_dom_id)
+        || response.contains("EmployeeReports_row_")
+        || response.contains("RowData");
+    let (reports, reports_verified) =
+        parse_calendar_existing_reports_checked(&response, &context.employee_id, context.date)
+            .unwrap_or_else(|_| (Vec::new(), false));
+    let picker_rows = extract_picker_rows(&response, &context.employee_id, context.date);
     Ok((
         preview,
         CalendarSubmitContext {
@@ -1532,19 +1744,57 @@ pub(crate) async fn delete_calendar_report(
             employee_id: context.employee_id.clone(),
             fields,
             reports,
+            picker_rows,
+            reports_verified,
         },
+        response_has_grid,
     ))
 }
+
+#[derive(Debug)]
+pub(crate) struct PartialDeleteError {
+    pub(crate) date: Date,
+    pub(crate) committed: Vec<SubmitPreview>,
+    pub(crate) source: anyhow::Error,
+}
+
+impl std::fmt::Display for PartialDeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "partial commit for {}: deleted {} conflicting calendar row(s), then follow-up step failed: {:#}",
+            self.date.strftime("%Y-%m-%d"),
+            self.committed.len(),
+            self.source,
+        )
+    }
+}
+
+impl std::error::Error for PartialDeleteError {}
 
 pub(crate) async fn delete_conflicting_absence_reports(
     client: &mut HilanClient,
     mut context: CalendarSubmitContext,
     desired_type_code: &str,
+    project_submit: Option<&AttendanceSubmit>,
     execute: bool,
 ) -> Result<(Vec<SubmitPreview>, CalendarSubmitContext)> {
     let mut previews = Vec::new();
 
     loop {
+        if execute && !previews.is_empty() {
+            if let Some(submit) = project_submit {
+                if let Err(err) = validate_calendar_project_target(&context, submit) {
+                    return Err(PartialDeleteError {
+                        date: context.date,
+                        committed: previews,
+                        source: err,
+                    }
+                    .into());
+                }
+            }
+        }
+
         let Some(report) = conflicting_absence_reports(&context, desired_type_code)
             .into_iter()
             .next()
@@ -1554,17 +1804,91 @@ pub(crate) async fn delete_conflicting_absence_reports(
 
         let deleted_object_id = report.object_id.clone();
         let previous_context = context.clone();
-        let (preview, refreshed_context) =
-            delete_calendar_report(client, &context, &report, execute).await?;
+        let (preview, refreshed_context, response_has_grid) =
+            match delete_calendar_report(client, &context, &report, execute).await {
+                Ok(result) => result,
+                Err(err) if execute && !previews.is_empty() => {
+                    return Err(PartialDeleteError {
+                        date: context.date,
+                        committed: previews,
+                        source: err,
+                    }
+                    .into());
+                }
+                Err(err) => return Err(err),
+            };
         previews.push(preview);
-        context =
-            merge_deleted_report_context(previous_context, refreshed_context, &deleted_object_id);
+        context = if execute && !response_has_grid {
+            // An accepted delete can return a minimal delta with only
+            // script/hidden fields (no updated grid or row controls). Reload
+            // the fresh selected-day form so subsequent validation and replay
+            // see the real post-delete fields and rows.
+            let reloaded = match load_calendar_submit_context(client, context.date).await {
+                Ok(reloaded) => reloaded,
+                Err(err) => {
+                    return Err(PartialDeleteError {
+                        date: context.date,
+                        committed: previews,
+                        source: err.context("reloading selected-day form failed"),
+                    }
+                    .into());
+                }
+            };
+            if reloaded
+                .reports
+                .iter()
+                .any(|existing| existing.object_id == deleted_object_id)
+            {
+                return Err(PartialDeleteError {
+                    date: context.date,
+                    committed: previews,
+                    source: anyhow!(
+                        "delete outcome unknown: reloaded server grid still shows deleted row '{deleted_object_id}'"
+                    ),
+                }
+                .into());
+            }
+            reloaded
+        } else {
+            if execute
+                && refreshed_context
+                    .reports
+                    .iter()
+                    .any(|existing| existing.object_id == deleted_object_id)
+            {
+                return Err(PartialDeleteError {
+                    date: context.date,
+                    committed: previews,
+                    source: anyhow!(
+                        "delete outcome unknown: refreshed server grid still shows deleted row '{deleted_object_id}'"
+                    ),
+                }
+                .into());
+            }
+            merge_deleted_report_context(
+                previous_context,
+                refreshed_context,
+                &deleted_object_id,
+                response_has_grid,
+            )
+        };
     }
 }
 
 pub async fn fix_error_day(
     client: &mut HilanClient,
     submit: &AttendanceSubmit,
+    report_id: &str,
+    error_type: &str,
+    execute: bool,
+) -> Result<SubmitPreview> {
+    fix_error_day_with_project(client, submit, None, report_id, error_type, execute).await
+}
+
+pub(crate) async fn fix_error_day_with_project(
+    client: &mut HilanClient,
+    submit: &AttendanceSubmit,
+    resolved_project: Option<&crate::api::ProjectItem>,
     report_id: &str,
     error_type: &str,
     execute: bool,
@@ -1587,7 +1911,9 @@ pub async fn fix_error_day(
         client,
         &url,
         submit,
+        resolved_project,
         report_id,
+        "row_0_0",
         "שמור וסגור",
         execute,
         fields,
@@ -1673,7 +1999,9 @@ async fn replay_submit_with_fields(
     client: &mut HilanClient,
     url: &str,
     submit: &AttendanceSubmit,
+    resolved_project: Option<&crate::api::ProjectItem>,
     object_id: &str,
+    row_name: &str,
     button_value: &str,
     execute: bool,
     base_fields: BTreeMap<String, String>,
@@ -1692,12 +2020,14 @@ async fn replay_submit_with_fields(
 
     let prefix = day_field_prefix(&employee_id, submit.date);
     let row_field =
-        |fragment: &str| format!("{prefix}$cellOf_{fragment}_row_0_0${fragment}_row_0_0");
+        |fragment: &str| format!("{prefix}$cellOf_{fragment}_{row_name}${fragment}_{row_name}");
     let entry_key = row_field(FIELD_MANUAL_ENTRY);
     let exit_key = row_field(FIELD_MANUAL_EXIT);
     let comment_key = row_field(FIELD_COMMENT);
     let type_key = row_field(FIELD_SYMBOL);
     let completion_key = row_field(FIELD_COMPLETION);
+    let project_text_key = format!("{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00");
+    let project_value_key = format!("{project_text_key}$value");
     let button_name = format!("{prefix}$btnSave");
 
     let mut replay_fields = base_fields;
@@ -1743,6 +2073,39 @@ async fn replay_submit_with_fields(
         overrides.push((comment_key.clone(), String::new()));
     }
 
+    let mut resolved_project_name = None;
+    let mut resolved_project_id = None;
+    if let Some(project_query) = &submit.project {
+        if !replay_fields.contains_key(&project_text_key) {
+            let page_label = match page {
+                SubmitPage::Calendar => "calendar",
+                SubmitPage::ErrorWizard => "error-wizard",
+            };
+            bail!(
+                "Hilan {page_label} form for {} does not expose a Project picker on {}; cannot apply --project.",
+                submit.date.strftime("%Y-%m-%d"),
+                row_name
+            );
+        }
+        let resolved = match resolved_project {
+            Some(project) => project.clone(),
+            None => {
+                crate::api::resolve_project(
+                    client,
+                    submit.date,
+                    &employee_id,
+                    project_query,
+                    submit.project_exact_id,
+                )
+                .await?
+            }
+        };
+        resolved_project_name = Some(resolved.name.clone());
+        resolved_project_id = Some(resolved.id.clone());
+        overrides.push((project_text_key, resolved.name));
+        overrides.push((project_value_key, resolved.id));
+    }
+
     if needs_completion_checkbox {
         overrides.push((completion_key.clone(), "on".to_string()));
     }
@@ -1773,6 +2136,7 @@ async fn replay_submit_with_fields(
         submit,
         short_employee_id,
         object_id,
+        row_name,
         include_completion_dirty,
     );
     let reports_grid_key = format!(
@@ -1835,6 +2199,8 @@ async fn replay_submit_with_fields(
         button_value: button_value.to_string(),
         employee_id,
         payload_display,
+        resolved_project: resolved_project_name,
+        resolved_project_id,
         executed: execute,
     })
 }
@@ -1845,6 +2211,7 @@ fn build_dirty_fields_json(
     submit: &AttendanceSubmit,
     short_employee_id: u32,
     object_id: &str,
+    row_name: &str,
     completion_to_standard: bool,
 ) -> String {
     // The browser marks the full editable row dirty even when the values are blank.
@@ -1854,16 +2221,20 @@ fn build_dirty_fields_json(
         "\"Comment\":true",
         "\"Symbol.SymbolId\":true",
     ];
+    if submit.project.is_some() {
+        dirty.push("\"Project.ProjectForView\":true");
+    }
     if completion_to_standard {
         dirty.push("\"CompletionToStandard\":true");
     }
     format!(
-        "[{{\"DirtyFields\":{{{}}},\"EmployeeId\":{},\"IsRangeObject\":false,\"ReportDate\":\"{}-{}-{}\",\"RequestRowName\":\"row_0_0\",\"ReportTypeName\":\"RG\",\"ObjectId\":\"{}\"}}]",
+        "[{{\"DirtyFields\":{{{}}},\"EmployeeId\":{},\"IsRangeObject\":false,\"ReportDate\":\"{}-{}-{}\",\"RequestRowName\":\"{}\",\"ReportTypeName\":\"RG\",\"ObjectId\":\"{}\"}}]",
         dirty.join(","),
         short_employee_id,
         submit.date.year(),
         submit.date.month(),
         submit.date.day(),
+        row_name,
         object_id,
     )
 }
@@ -1931,33 +2302,61 @@ fn calendar_grid_dom_id(employee_id: &str, date: Date) -> String {
     )
 }
 
-fn parse_calendar_existing_reports(
+fn parse_calendar_existing_reports_checked(
     html: &str,
     employee_id: &str,
     date: Date,
-) -> Result<Vec<CalendarExistingReport>> {
+) -> Result<(Vec<CalendarExistingReport>, bool)> {
     let dom_rows = parse_calendar_report_rows_from_dom(html, employee_id, date)?;
     if dom_rows.is_empty() {
-        return Ok(Vec::new());
+        let verified = parse_row_data_entries(html, date)
+            .map(|rows| rows.iter().all(|r| r.id == EMPTY_OBJECT_ID))
+            .unwrap_or(false);
+        return Ok((Vec::new(), verified));
     }
 
     let data_rows = parse_row_data_entries(html, date)?;
+    let dom_count = dom_rows.len();
     let mut used = vec![false; data_rows.len()];
-    let mut reports = Vec::with_capacity(dom_rows.len());
+    let mut reports = Vec::with_capacity(dom_count);
+    let mut all_symbol_matched = true;
 
     for dom_row in dom_rows {
-        let match_idx = data_rows
-            .iter()
-            .enumerate()
-            .find(|(idx, row)| {
-                !used[*idx]
-                    && dom_row.symbol_code.as_deref()
-                        == row.symbol.as_ref().and_then(|s| s.first.as_deref())
+        let matching_indices: Vec<usize> = dom_row
+            .symbol_code
+            .as_deref()
+            .map(|dom_sym| {
+                data_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, row)| {
+                        (!used[idx]
+                            && row.symbol.as_ref().and_then(|s| s.first.as_deref())
+                                == Some(dom_sym))
+                        .then_some(idx)
+                    })
+                    .collect()
             })
-            .map(|(idx, _)| idx)
-            .or_else(|| used.iter().position(|is_used| !is_used));
+            .unwrap_or_default();
+        let match_idx = match matching_indices.as_slice() {
+            [only] => Some(*only),
+            [first, ..] => {
+                // Multiple distinct server records share this symbol; retain
+                // first-unused pairing for legacy submits, but mark unverified
+                // so project mode rejects before any write.
+                all_symbol_matched = false;
+                Some(*first)
+            }
+            [] => {
+                // Legacy fallback: retain first-unused pairing for non-project
+                // submits, but mark the row list unverified for project mode.
+                all_symbol_matched = false;
+                used.iter().position(|is_used| !is_used)
+            }
+        };
 
         let Some(idx) = match_idx else {
+            all_symbol_matched = false;
             continue;
         };
         used[idx] = true;
@@ -1983,7 +2382,21 @@ fn parse_calendar_existing_reports(
         });
     }
 
-    Ok(reports)
+    let all_populated_matched = data_rows
+        .iter()
+        .enumerate()
+        .all(|(idx, row)| used[idx] || row.id == EMPTY_OBJECT_ID);
+    let verified = all_symbol_matched && reports.len() == dom_count && all_populated_matched;
+    Ok((reports, verified))
+}
+
+#[cfg(test)]
+fn parse_calendar_existing_reports(
+    html: &str,
+    employee_id: &str,
+    date: Date,
+) -> Result<Vec<CalendarExistingReport>> {
+    parse_calendar_existing_reports_checked(html, employee_id, date).map(|(reports, _)| reports)
 }
 
 fn parse_calendar_report_rows_from_dom(
@@ -2149,9 +2562,16 @@ fn merge_deleted_report_context(
     previous: CalendarSubmitContext,
     mut refreshed: CalendarSubmitContext,
     deleted_object_id: &str,
+    response_has_grid: bool,
 ) -> CalendarSubmitContext {
-    if refreshed.reports.is_empty() {
+    if refreshed.reports.is_empty() && !refreshed.reports_verified {
         refreshed.reports = previous.reports;
+        if !response_has_grid {
+            refreshed.reports_verified = previous.reports_verified;
+        }
+    }
+    if !response_has_grid && refreshed.picker_rows.is_empty() {
+        refreshed.picker_rows = previous.picker_rows;
     }
     refreshed
         .reports
@@ -2628,13 +3048,15 @@ mod tests {
             entry_time: None,
             exit_time: None,
             comment: None,
+            project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
             default_work_day: false,
         };
 
-        let json = build_dirty_fields_json(&submit, 27, EMPTY_OBJECT_ID, true);
+        let json = build_dirty_fields_json(&submit, 27, EMPTY_OBJECT_ID, "row_0_0", true);
 
         assert!(json.contains("\"ManualEntry\":true"));
         assert!(json.contains("\"ManualExit\":true"));
@@ -2654,16 +3076,120 @@ mod tests {
             entry_time: Some("09:00".to_string()),
             exit_time: Some("18:00".to_string()),
             comment: Some("office".to_string()),
+            project: None,
+            project_exact_id: false,
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
             default_work_day: false,
         };
 
-        let json = build_dirty_fields_json(&submit, 27, "report-1", false);
+        let json = build_dirty_fields_json(&submit, 27, "report-1", "row_0_0", false);
 
         assert!(json.contains("\"ObjectId\":\"report-1\""));
         assert!(!json.contains("\"CompletionToStandard\":true"));
+        assert!(!json.contains("\"Project.ProjectForView\":true"));
+
+        let mut with_project = submit;
+        with_project.project = Some("1001".to_string());
+        let json_with_project =
+            build_dirty_fields_json(&with_project, 27, "report-1", "row_0_1", false);
+        assert!(json_with_project.contains("\"Project.ProjectForView\":true"));
+        assert!(json_with_project.contains("\"RequestRowName\":\"row_0_1\""));
+    }
+
+    #[test]
+    fn calendar_submit_target_preserves_legacy_selection_without_project_and_requires_uniqueness_with_project(
+    ) {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let make_report = |id: &str, row: &str, sym: &str| CalendarExistingReport {
+            object_id: id.to_string(),
+            employee_id: 27,
+            row_name: format!("ctl00$mp$RG_Days_460627_2026_04$sysCol_EmployeeReports_{row}"),
+            symbol_code: Some(sym.to_string()),
+            symbol_name: Some("type".to_string()),
+            is_absence: false,
+            report_date_iso_utc: "2026-04-09T21:00:00.000Z".to_string(),
+        };
+        let multi_same_type = CalendarSubmitContext {
+            url: "https://example/cal".to_string(),
+            date,
+            employee_id: "460627".to_string(),
+            fields: BTreeMap::new(),
+            reports: vec![
+                make_report("obj-1", "row_0_0", "120"),
+                make_report("obj-2", "row_0_1", "120"),
+            ],
+            picker_rows: std::collections::BTreeSet::from([
+                "row_0_0".to_string(),
+                "row_0_1".to_string(),
+            ]),
+            reports_verified: true,
+        };
+
+        let mut submit = AttendanceSubmit {
+            date,
+            attendance_type_code: Some("120".to_string()),
+            entry_time: Some("09:00".to_string()),
+            exit_time: Some("18:00".to_string()),
+            comment: None,
+            project: None,
+            project_exact_id: false,
+            clear_entry: false,
+            clear_exit: false,
+            clear_comment: false,
+            default_work_day: false,
+        };
+
+        // Without --project: preserves existing first-populated-row behavior
+        assert_eq!(
+            calendar_submit_target(&multi_same_type, &submit).unwrap(),
+            ("obj-1", "row_0_0")
+        );
+
+        // With --project and multiple same-type rows: rejects as ambiguous
+        submit.project = Some("1001".to_string());
+        assert!(calendar_submit_target(&multi_same_type, &submit).is_err());
+
+        // With --project and one uniquely matching row among multiple: targets that row
+        let unique_match = CalendarSubmitContext {
+            reports: vec![
+                make_report("obj-1", "row_0_0", "0"),
+                make_report("obj-2", "row_0_1", "120"),
+            ],
+            ..multi_same_type.clone()
+        };
+        assert_eq!(
+            calendar_submit_target(&unique_match, &submit).unwrap(),
+            ("obj-2", "row_0_1")
+        );
+
+        // With --project and no attendance_type_code on multiple rows: rejects
+        submit.attendance_type_code = None;
+        assert!(calendar_submit_target(&unique_match, &submit).is_err());
+
+        // With --project and empty day: targets known empty slot
+        let empty = CalendarSubmitContext {
+            reports: Vec::new(),
+            ..multi_same_type
+        };
+        assert_eq!(
+            calendar_submit_target(&empty, &submit).unwrap(),
+            (EMPTY_OBJECT_ID, "row_0_0")
+        );
+    }
+
+    #[test]
+    fn extract_picker_rows_parses_form_free_update_panel_delta() {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let fragment = r#"<table><tr><td><input name="ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00" type="text" value="Type project code/name" /></td></tr></table>"#;
+        let delta = format!("{}|updatePanel|calendarGrid|{}|", fragment.len(), fragment);
+
+        let rows = extract_picker_rows(&delta, "460627", date);
+        assert!(
+            rows.contains("row_0_0"),
+            "form-free updatePanel delta must extract ProjectForView picker row"
+        );
     }
 
     #[test]
@@ -2771,6 +3297,8 @@ mod tests {
             date,
             employee_id: "460627".to_string(),
             fields: BTreeMap::new(),
+            picker_rows: std::collections::BTreeSet::new(),
+            reports_verified: true,
             reports: vec![
                 CalendarExistingReport {
                     object_id: "keep-match".to_string(),
