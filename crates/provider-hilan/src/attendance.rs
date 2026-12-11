@@ -1328,12 +1328,12 @@ pub(crate) async fn submit_day_with_context_and_project(
     validate_calendar_project_target(&context, submit)?;
 
     let mut steps = Vec::new();
-    let mut deleted_conflict = false;
+    let mut deleted_count = 0usize;
 
     if let Some(desired_type_code) = submit.attendance_type_code.as_deref() {
         let (delete_previews, refreshed_context) =
             delete_conflicting_absence_reports(client, context, desired_type_code, execute).await?;
-        deleted_conflict = !delete_previews.is_empty();
+        deleted_count = delete_previews.len();
         steps.extend(delete_previews.into_iter().map(|preview| {
             (
                 "delete the conflicting calendar row before applying the requested attendance",
@@ -1343,7 +1343,25 @@ pub(crate) async fn submit_day_with_context_and_project(
         context = refreshed_context;
     }
 
-    let (object_id, row_name) = calendar_submit_target(&context, submit)?;
+    let with_delete_receipt = |err: anyhow::Error, count: usize| -> anyhow::Error {
+        if execute && count > 0 {
+            err.context(format!(
+                "partial commit for {}: deleted {} conflicting calendar row(s), then follow-up submit failed",
+                submit.date.strftime("%Y-%m-%d"),
+                count
+            ))
+        } else {
+            err
+        }
+    };
+
+    if execute && deleted_count > 0 {
+        validate_calendar_project_target(&context, submit)
+            .map_err(|err| with_delete_receipt(err, deleted_count))?;
+    }
+
+    let (object_id, row_name) = calendar_submit_target(&context, submit)
+        .map_err(|err| with_delete_receipt(err, deleted_count))?;
     let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
     let submit_result = replay_submit_with_fields(
         client,
@@ -1367,7 +1385,7 @@ pub(crate) async fn submit_day_with_context_and_project(
         )),
         Err(err)
             if execute
-                && !deleted_conflict
+                && deleted_count == 0
                 && is_conflicting_report_error(&err)
                 && submit.attendance_type_code.is_some() =>
         {
@@ -1391,14 +1409,18 @@ pub(crate) async fn submit_day_with_context_and_project(
                 execute,
             )
             .await?;
-            if !delete_previews.is_empty() {
+            let retry_deleted = delete_previews.len();
+            if retry_deleted > 0 {
                 steps.extend(delete_previews.into_iter().map(|preview| {
                     (
                         "delete the conflicting calendar row after Hilan rejected the first submit",
                         preview,
                     )
                 }));
-                let (object_id, row_name) = calendar_submit_target(&refreshed_context, submit)?;
+                validate_calendar_project_target(&refreshed_context, submit)
+                    .map_err(|err| with_delete_receipt(err, retry_deleted))?;
+                let (object_id, row_name) = calendar_submit_target(&refreshed_context, submit)
+                    .map_err(|err| with_delete_receipt(err, retry_deleted))?;
                 let (object_id, row_name) = (object_id.to_string(), row_name.to_string());
                 let preview = replay_submit_with_fields(
                     client,
@@ -1412,7 +1434,8 @@ pub(crate) async fn submit_day_with_context_and_project(
                     refreshed_context.fields,
                     SubmitPage::Calendar,
                 )
-                .await?;
+                .await
+                .map_err(|err| with_delete_receipt(err, retry_deleted))?;
                 Ok(compose_submit_preview_steps(
                     preview,
                     &steps,
@@ -1422,7 +1445,7 @@ pub(crate) async fn submit_day_with_context_and_project(
                 Err(err)
             }
         }
-        Err(err) => Err(err),
+        Err(err) => Err(with_delete_receipt(err, deleted_count)),
     }
 }
 
@@ -1742,12 +1765,28 @@ pub(crate) async fn delete_conflicting_absence_reports(
         let (preview, refreshed_context, response_has_grid) =
             delete_calendar_report(client, &context, &report, execute).await?;
         previews.push(preview);
-        context = merge_deleted_report_context(
-            previous_context,
-            refreshed_context,
-            &deleted_object_id,
-            response_has_grid,
-        );
+        context = if execute && !response_has_grid {
+            // An accepted delete can return a minimal delta with only
+            // script/hidden fields (no updated grid or row controls). Reload
+            // the fresh selected-day form so subsequent validation and replay
+            // see the real post-delete fields and rows.
+            load_calendar_submit_context(client, context.date)
+                .await
+                .with_context(|| {
+                    format!(
+                        "partial commit for {}: deleted {} conflicting calendar row(s), then reloading selected-day form failed",
+                        context.date.strftime("%Y-%m-%d"),
+                        previews.len(),
+                    )
+                })?
+        } else {
+            merge_deleted_report_context(
+                previous_context,
+                refreshed_context,
+                &deleted_object_id,
+                response_has_grid,
+            )
+        };
     }
 }
 
@@ -2195,20 +2234,28 @@ fn parse_calendar_existing_reports_checked(
     let dom_count = dom_rows.len();
     let mut used = vec![false; data_rows.len()];
     let mut reports = Vec::with_capacity(dom_count);
+    let mut all_symbol_matched = true;
 
     for dom_row in dom_rows {
-        let match_idx = data_rows
-            .iter()
-            .enumerate()
-            .find(|(idx, row)| {
-                !used[*idx]
-                    && dom_row.symbol_code.as_deref()
-                        == row.symbol.as_ref().and_then(|s| s.first.as_deref())
+        let exact_symbol_idx = dom_row.symbol_code.as_deref().and_then(|dom_sym| {
+            data_rows.iter().enumerate().find_map(|(idx, row)| {
+                (!used[idx]
+                    && row.symbol.as_ref().and_then(|s| s.first.as_deref()) == Some(dom_sym))
+                .then_some(idx)
             })
-            .map(|(idx, _)| idx)
-            .or_else(|| used.iter().position(|is_used| !is_used));
+        });
+        let match_idx = match exact_symbol_idx {
+            Some(idx) => Some(idx),
+            None => {
+                // Legacy fallback: retain first-unused pairing for non-project
+                // submits, but mark the row list unverified for project mode.
+                all_symbol_matched = false;
+                used.iter().position(|is_used| !is_used)
+            }
+        };
 
         let Some(idx) = match_idx else {
+            all_symbol_matched = false;
             continue;
         };
         used[idx] = true;
@@ -2238,7 +2285,7 @@ fn parse_calendar_existing_reports_checked(
         .iter()
         .enumerate()
         .all(|(idx, row)| used[idx] || row.id == EMPTY_OBJECT_ID);
-    let verified = reports.len() == dom_count && all_populated_matched;
+    let verified = all_symbol_matched && reports.len() == dom_count && all_populated_matched;
     Ok((reports, verified))
 }
 
