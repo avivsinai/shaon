@@ -5125,15 +5125,13 @@ mod tests {
             .await
             .expect_err("unverified refreshed grid must stop before second delete");
 
+        assert_eq!(err.code, "attendance_submit_outcome_unknown");
         assert!(
-            err.message
-                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
-            "error must include committed first delete receipt: {}",
+            err.message.contains("0 confirmed deletes"),
+            "unverified refreshed grid must not promote unconfirmed delete to committed: {}",
             err.message
         );
-        assert!(err
-            .message
-            .contains("Could not verify existing attendance rows"));
+        assert!(err.message.contains("did not verify removal"));
         let requests = recorded.lock().unwrap();
         assert_eq!(requests.len(), 4, "second delete must NOT be sent");
 
@@ -5260,9 +5258,8 @@ mod tests {
 
         assert_eq!(err.code, "attendance_submit_outcome_unknown");
         assert!(
-            err.message
-                .contains("partial commit for 2026-04-10: deleted 1 conflicting calendar row(s)"),
-            "error must carry partial delete receipt: {}",
+            err.message.contains("0 confirmed deletes"),
+            "unconfirmed delete must not be counted as committed: {}",
             err.message
         );
         assert!(err.message.contains("conflict-vacation"));
