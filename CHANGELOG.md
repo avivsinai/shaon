@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-12
+### Changed
+- Updated the MCP SDK and its macros to 3.13.0.
+
+
 ## [0.12.2] - 2026-12-11
 ### Security
 - Updated `serde_json` to 1.0.157 to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
