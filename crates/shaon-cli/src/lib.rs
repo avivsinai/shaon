@@ -10,18 +10,20 @@ use jiff::{civil::Date, ZonedDateTime};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use hr_core::use_cases;
 use provider_hilan::{attendance, client, ontology, Config, HilanProvider};
 
 use attendance::is_time_pattern;
-use client::HilanClient;
+use client::{
+    HilanClient, LoginOutcome, TwoFactorRequiredError, VerificationChallenge, VerificationMethod,
+};
 
 // ---------------------------------------------------------------------------
 // Overview command response types
@@ -302,6 +304,10 @@ struct AuthArgs {
     /// Prompt for a new password even if stored credentials already exist
     #[arg(long)]
     force_prompt: bool,
+
+    /// Opt in to asking Hilan to remember this browser during 2-step verification
+    #[arg(long)]
+    save_browser: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -617,15 +623,8 @@ pub async fn run() -> Result<()> {
         return run_mcp_server().await;
     }
 
-    let filter = if cli.verbose {
-        "debug"
-    } else if cli.quiet {
-        "error"
-    } else {
-        "info"
-    };
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(build_log_filter(cli.verbose, cli.quiet))
         .with_writer(std::io::stderr)
         .init();
 
@@ -647,52 +646,134 @@ pub async fn run() -> Result<()> {
     let subdomain = config.subdomain.clone();
     let json = cli.json;
 
-    match cli.command {
-        Commands::Auth(args) => run_auth(config, json, args.force_prompt).await?,
+    let result = match cli.command {
+        Commands::Auth(args) => run_auth(config, json, args).await,
         Commands::Attendance { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_attendance_command(command, client, &subdomain, json).await?;
+            run_attendance_command(command, client, &subdomain, json).await
         }
         Commands::Payroll { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_payroll_command(command, client, json).await?;
+            run_payroll_command(command, client, json).await
         }
         Commands::Reports { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_reports_command(command, client, json).await?;
+            run_reports_command(command, client, json).await
         }
         Commands::Cache { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_cache_command(command, client, &subdomain, json).await?;
+            run_cache_command(command, client, &subdomain, json).await
         }
         Commands::Serve => unreachable!("handled above"),
         Commands::Completions { .. } => unreachable!("handled above"),
+    };
+
+    if let Err(err) = result {
+        if json {
+            if let Some(envelope) = two_factor_json_error(&err) {
+                let _ = print_json(&envelope);
+                std::process::exit(1);
+            }
+        }
+        return Err(err);
     }
 
     Ok(())
 }
 
-async fn run_auth(config: Config, json: bool, force_prompt: bool) -> Result<()> {
-    if force_prompt {
-        prompt_and_store_credentials(config).await?;
+fn two_factor_json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
+    if let Some(provider_err) = err
+        .chain()
+        .find_map(|cause| {
+            cause.downcast_ref::<ProviderError>().or_else(|| {
+                cause
+                    .downcast_ref::<RenderedProviderError>()
+                    .map(|rendered| &rendered.provider_error)
+            })
+        })
+        .filter(|e| {
+            e.code == "two_factor_required"
+                || e.details
+                    .as_ref()
+                    .and_then(|d| d.get("two_factor_required"))
+                    .is_some()
+        })
+    {
+        return Some(serde_json::json!({
+            "error": {
+                "code": provider_err.code,
+                "message": provider_err.message,
+                "retryable": provider_err.retryable,
+                "details": provider_err.details,
+            }
+        }));
+    }
+    if let Some(two_factor) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TwoFactorRequiredError>())
+    {
+        let mapped = HilanProvider::map_error(
+            "two_factor_required",
+            anyhow::Error::new(two_factor.clone()),
+        );
+        return Some(serde_json::json!({
+            "error": {
+                "code": mapped.code,
+                "message": mapped.message,
+                "retryable": mapped.retryable,
+                "details": mapped.details,
+            }
+        }));
+    }
+    None
+}
+
+fn build_log_filter(verbose: bool, quiet: bool) -> tracing_subscriber::EnvFilter {
+    if quiet && !verbose {
+        return tracing_subscriber::EnvFilter::new("error");
+    }
+    let base = if verbose { "debug" } else { "info" };
+    tracing_subscriber::EnvFilter::new(format!(
+        "{base},cookie_store=warn,reqwest_cookie_store=warn,hyper=warn,hyper_util=warn,h2=warn"
+    ))
+}
+
+async fn run_auth(config: Config, json: bool, args: AuthArgs) -> Result<()> {
+    let save_browser = args.save_browser;
+
+    if args.force_prompt {
+        prompt_and_store_credentials(config, json, save_browser).await?;
     } else {
         match config.get_password() {
-            Ok(_) => {
+            Ok(secret) => {
                 eprintln!("Password already available. Testing login...");
                 let mut client = provider_hilan::build_provider(config.clone())?.into_inner();
-                if let Err(err) = client.login().await {
-                    if should_prompt_for_fresh_password(&err) {
+                match client
+                    .begin_login_with_password(secret.expose_secret())
+                    .await
+                {
+                    Ok(LoginOutcome::Authenticated) => {}
+                    Ok(LoginOutcome::VerificationRequired(challenge)) => {
+                        complete_interactive_verification(
+                            &mut client,
+                            secret.expose_secret(),
+                            challenge,
+                            save_browser,
+                            json,
+                        )
+                        .await?;
+                    }
+                    Err(err) if should_prompt_for_fresh_password(&err) => {
                         eprintln!(
                             "Stored credentials failed verification. Prompting for a new password..."
                         );
-                        prompt_and_store_credentials(config).await?;
-                    } else {
-                        return Err(err);
+                        prompt_and_store_credentials(config, json, save_browser).await?;
                     }
+                    Err(err) => return Err(err),
                 }
             }
             Err(_) => {
-                prompt_and_store_credentials(config).await?;
+                prompt_and_store_credentials(config, json, save_browser).await?;
             }
         }
     }
@@ -708,13 +789,260 @@ fn should_prompt_for_fresh_password(err: &anyhow::Error) -> bool {
     message.contains("login failed") || message.contains("password change required")
 }
 
-async fn prompt_and_store_credentials(config: Config) -> Result<Config> {
+async fn prompt_and_store_credentials(
+    config: Config,
+    json: bool,
+    save_browser: bool,
+) -> Result<Config> {
+    if json || !std::io::stdin().is_terminal() {
+        bail!(
+            "Credentials are required. Run `shaon auth` in an interactive terminal to authenticate."
+        );
+    }
     let password = rpassword::prompt_password("Enter your Hilan password (input is hidden): ")
         .context("read password from terminal")?;
     let pending = config.prepare_stored_credentials(password);
     let mut client = provider_hilan::build_provider(config.clone())?.into_inner();
-    client.login_with_password(pending.password()).await?;
-    pending.commit()
+    match client.begin_login_with_password(pending.password()).await? {
+        LoginOutcome::Authenticated => {}
+        LoginOutcome::VerificationRequired(challenge) => {
+            complete_interactive_verification(
+                &mut client,
+                pending.password(),
+                challenge,
+                save_browser,
+                json,
+            )
+            .await?;
+        }
+    }
+    let committed = pending.commit()?;
+    // Persist cookies after committing credentials so the newly generated
+    // local master key is available in the keychain to encrypt both session
+    // cookies and any trusted-browser cookie set during 2-step verification.
+    client.save_cookies();
+    Ok(committed)
+}
+
+const MAX_VERIFICATION_ATTEMPTS: usize = 5;
+const MAX_SMS_RESENDS: usize = 3;
+const SMS_RESEND_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResendBlocked {
+    LimitReached { max: usize },
+    Cooldown { remaining: Duration },
+}
+
+#[derive(Debug, Clone)]
+struct ResendLimiter {
+    max_resends: usize,
+    cooldown: Duration,
+    used: usize,
+    last_attempt: Option<Instant>,
+}
+
+impl ResendLimiter {
+    fn new(max_resends: usize, cooldown: Duration) -> Self {
+        Self {
+            max_resends,
+            cooldown,
+            used: 0,
+            last_attempt: None,
+        }
+    }
+
+    fn check(&self, now: Instant) -> std::result::Result<(), ResendBlocked> {
+        if self.used >= self.max_resends {
+            return Err(ResendBlocked::LimitReached {
+                max: self.max_resends,
+            });
+        }
+        if let Some(last) = self.last_attempt {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < self.cooldown {
+                return Err(ResendBlocked::Cooldown {
+                    remaining: self.cooldown - elapsed,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_attempt(&mut self, now: Instant) {
+        self.used = self.used.saturating_add(1);
+        self.last_attempt = Some(now);
+    }
+
+    fn remaining_resends(&self) -> usize {
+        self.max_resends.saturating_sub(self.used)
+    }
+}
+
+fn parse_yes_no_default_no(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn prompt_save_browser() -> Result<bool> {
+    eprint!("Remember this browser for future logins? [y/N]: ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let bytes = std::io::stdin()
+        .read_line(&mut answer)
+        .context("read browser trust preference from terminal")?;
+    if bytes == 0 {
+        bail!("Verification cancelled.");
+    }
+    Ok(parse_yes_no_default_no(&answer))
+}
+
+async fn complete_interactive_verification(
+    client: &mut HilanClient,
+    password: &str,
+    mut challenge: VerificationChallenge,
+    save_browser_flag: bool,
+    json: bool,
+) -> Result<()> {
+    if json || !std::io::stdin().is_terminal() {
+        return Err(TwoFactorRequiredError { challenge }.into());
+    }
+
+    print_verification_banner(&challenge, save_browser_flag);
+
+    let mut save_browser_decision = if save_browser_flag { Some(true) } else { None };
+    let mut attempts = 0usize;
+    let mut resend_limiter = ResendLimiter::new(MAX_SMS_RESENDS, SMS_RESEND_COOLDOWN);
+
+    loop {
+        if challenge.is_save_browser_offered() && save_browser_decision.is_none() {
+            save_browser_decision = Some(prompt_save_browser()?);
+        }
+
+        let prompt = match challenge.method {
+            VerificationMethod::Sms => {
+                "Enter SMS verification code (input is hidden; type 'resend' for a new SMS): "
+            }
+            VerificationMethod::Authenticator => {
+                "Enter authenticator verification code (input is hidden): "
+            }
+            VerificationMethod::None | VerificationMethod::Unknown(_) => {
+                "Enter verification code (input is hidden): "
+            }
+        };
+
+        let raw_input = match rpassword::prompt_password(prompt) {
+            Ok(value) => Zeroizing::new(value),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                bail!("Verification cancelled.");
+            }
+            Err(err) => return Err(err).context("read verification code from terminal"),
+        };
+
+        let code = raw_input.trim();
+        if code.is_empty() {
+            eprintln!("Please enter the verification code.");
+            continue;
+        }
+
+        if challenge.method == VerificationMethod::Sms && code.eq_ignore_ascii_case("resend") {
+            drop(raw_input);
+            match resend_limiter.check(Instant::now()) {
+                Ok(()) => {
+                    let result = client.resend_verification_sms().await;
+                    resend_limiter.record_attempt(Instant::now());
+                    match result {
+                        Ok(()) => eprintln!(
+                            "Requested a new verification SMS ({} resend(s) remaining).",
+                            resend_limiter.remaining_resends()
+                        ),
+                        Err(err) => eprintln!(
+                            "Could not resend SMS ({err}). You can still enter your existing code."
+                        ),
+                    }
+                }
+                Err(ResendBlocked::LimitReached { max }) => {
+                    eprintln!(
+                        "Maximum SMS resends ({max}) reached. Enter your existing code or re-run `shaon auth`."
+                    );
+                }
+                Err(ResendBlocked::Cooldown { remaining }) => {
+                    let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+                    eprintln!("Please wait {secs}s before requesting another SMS.");
+                }
+            }
+            continue;
+        }
+
+        attempts += 1;
+        let should_save =
+            challenge.is_save_browser_offered() && save_browser_decision.unwrap_or(false);
+        let outcome = client
+            .complete_verification_with_password(password, code, challenge.method, should_save)
+            .await;
+        drop(raw_input);
+
+        match outcome? {
+            LoginOutcome::Authenticated => {
+                eprintln!("Verification succeeded.");
+                return Ok(());
+            }
+            LoginOutcome::VerificationRequired(next) => {
+                eprintln!("{}", verification_retry_message(next.code));
+                challenge = merge_verification_challenge(&challenge, next);
+                if attempts >= MAX_VERIFICATION_ATTEMPTS {
+                    bail!("Too many verification attempts. Re-run `shaon auth` to try again.");
+                }
+            }
+        }
+    }
+}
+
+fn verification_retry_message(code: Option<i32>) -> &'static str {
+    match code {
+        Some(20) => "Verification code is required.",
+        Some(22) => "Invalid verification code.",
+        Some(23) => "Verification code expired.",
+        _ => "Verification code was not accepted.",
+    }
+}
+
+fn print_verification_banner(challenge: &VerificationChallenge, save_browser_flag: bool) {
+    match (challenge.method, &challenge.cell_phone) {
+        (VerificationMethod::Sms, Some(phone)) => {
+            eprintln!("Two-step verification required. A code was sent via SMS to {phone}.");
+        }
+        (VerificationMethod::Sms, None) => {
+            eprintln!("Two-step verification required. A code was sent via SMS.");
+        }
+        (VerificationMethod::Authenticator, _) => {
+            eprintln!(
+                "Two-step verification required. Enter the code from your authenticator app."
+            );
+        }
+        _ => {
+            eprintln!("Two-step verification required.");
+        }
+    }
+
+    if save_browser_flag && challenge.is_save_browser_offered() {
+        eprintln!("This browser will be remembered for future logins (--save-browser).");
+    }
+}
+
+fn merge_verification_challenge(
+    previous: &VerificationChallenge,
+    next: VerificationChallenge,
+) -> VerificationChallenge {
+    VerificationChallenge {
+        method: if next.method == VerificationMethod::None {
+            previous.method
+        } else {
+            next.method
+        },
+        code: next.code,
+        cell_phone: next.cell_phone.or_else(|| previous.cell_phone.clone()),
+        save_browser_offered: next.save_browser_offered.or(previous.save_browser_offered),
+    }
 }
 
 async fn run_attendance_command(
@@ -1724,12 +2052,34 @@ fn attendance_source_label(source: hr_core::AttendanceSource) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+struct RenderedProviderError {
+    rendered: String,
+    provider_error: ProviderError,
+}
+
+impl std::fmt::Display for RenderedProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.rendered)
+    }
+}
+
+impl std::error::Error for RenderedProviderError {}
+
 fn provider_error(err: ProviderError) -> anyhow::Error {
+    if err.code == "two_factor_required" {
+        return anyhow::Error::new(err);
+    }
     if err.code == "attendance_fix_partial_commit" {
-        if let Some(details) = err.details.as_ref() {
-            if let Some(rendered) = render_partial_commit_message(&err.message, details) {
-                return anyhow::anyhow!(rendered);
-            }
+        if let Some(rendered) = err
+            .details
+            .as_ref()
+            .and_then(|details| render_partial_commit_message(&err.message, details))
+        {
+            return anyhow::Error::new(RenderedProviderError {
+                rendered,
+                provider_error: err,
+            });
         }
     }
     anyhow::anyhow!("{err}")
@@ -1779,6 +2129,14 @@ fn render_partial_commit_message(headline: &str, details: &serde_json::Value) ->
                 .unwrap_or("not_attempted");
             out.push_str(&format!("\n  - {key} ({outcome}): {label}"));
         }
+    }
+    if let Some(action) = details
+        .get("two_factor_required")
+        .and_then(|tf| tf.get("action"))
+        .and_then(|v| v.as_str())
+    {
+        out.push_str("\n\nTwo-factor verification required:\n  ");
+        out.push_str(action);
     }
     out.push_str(
         "\n\nHilan state may be inconsistent. Open the attendance calendar for this date and verify before retrying.",
@@ -1905,13 +2263,109 @@ mod tests {
     }
 
     #[test]
-    fn auth_force_prompt_flag_parses() {
-        let cli = Cli::try_parse_from(["shaon", "auth", "--force-prompt"]).expect("parse auth");
-
-        match cli.command {
-            Commands::Auth(AuthArgs { force_prompt }) => assert!(force_prompt),
+    fn auth_save_browser_flag_defaults_false_and_requires_opt_in() {
+        let default_cli = Cli::try_parse_from(["shaon", "auth"]).expect("parse default auth");
+        match default_cli.command {
+            Commands::Auth(AuthArgs {
+                force_prompt,
+                save_browser,
+            }) => {
+                assert!(!force_prompt);
+                assert!(!save_browser);
+            }
             other => panic!("unexpected command shape: {other:?}"),
         }
+
+        let opt_in_cli = Cli::try_parse_from(["shaon", "auth", "--force-prompt", "--save-browser"])
+            .expect("parse auth with --save-browser");
+        match opt_in_cli.command {
+            Commands::Auth(AuthArgs {
+                force_prompt,
+                save_browser,
+            }) => {
+                assert!(force_prompt);
+                assert!(save_browser);
+            }
+            other => panic!("unexpected command shape: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_yes_no_default_no_requires_explicit_yes() {
+        assert!(!parse_yes_no_default_no(""));
+        assert!(!parse_yes_no_default_no("   \n"));
+        assert!(!parse_yes_no_default_no("n"));
+        assert!(!parse_yes_no_default_no("no"));
+        assert!(!parse_yes_no_default_no("maybe"));
+        assert!(parse_yes_no_default_no("y"));
+        assert!(parse_yes_no_default_no("Y\n"));
+        assert!(parse_yes_no_default_no("yes"));
+        assert!(parse_yes_no_default_no(" YES "));
+    }
+
+    #[test]
+    fn resend_limiter_enforces_cooldown_and_max_count_including_failed_sends() {
+        let start = Instant::now();
+        let mut limiter = ResendLimiter::new(2, Duration::from_secs(30));
+
+        assert_eq!(limiter.check(start), Ok(()));
+        // Simulate a failed send attempt — still counts toward cooldown and limit.
+        limiter.record_attempt(start);
+        assert_eq!(limiter.remaining_resends(), 1);
+
+        assert_eq!(
+            limiter.check(start + Duration::from_secs(10)),
+            Err(ResendBlocked::Cooldown {
+                remaining: Duration::from_secs(20),
+            })
+        );
+
+        let after_cooldown = start + Duration::from_secs(30);
+        assert_eq!(limiter.check(after_cooldown), Ok(()));
+        limiter.record_attempt(after_cooldown);
+        assert_eq!(limiter.remaining_resends(), 0);
+
+        // Even well past cooldown, the bounded resend count blocks further attempts.
+        assert_eq!(
+            limiter.check(after_cooldown + Duration::from_secs(120)),
+            Err(ResendBlocked::LimitReached { max: 2 })
+        );
+    }
+
+    #[test]
+    fn build_log_filter_blocks_cookie_library_debug_logs_even_when_verbose() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct CaptureTargets(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureTargets {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(event.metadata().target().to_string());
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(build_log_filter(true, false))
+            .with(CaptureTargets(captured.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "cookie_store", "secret cookie=abc");
+            tracing::debug!(target: "reqwest_cookie_store", "secret cookie=xyz");
+            tracing::debug!(target: "hyper", "cookie header");
+            tracing::debug!(target: "provider_hilan", "allowed debug");
+            tracing::warn!(target: "cookie_store", "warn allowed");
+        });
+
+        let targets = captured.lock().unwrap();
+        assert_eq!(targets.as_slice(), &["provider_hilan", "cookie_store"]);
     }
 
     #[test]
@@ -1923,6 +2377,101 @@ mod tests {
         assert!(should_prompt_for_fresh_password(&stale));
         assert!(should_prompt_for_fresh_password(&changed));
         assert!(!should_prompt_for_fresh_password(&captcha));
+    }
+
+    #[test]
+    fn two_factor_json_error_serializes_from_both_provider_and_client_errors() {
+        let challenge = VerificationChallenge {
+            method: VerificationMethod::Sms,
+            code: Some(21),
+            cell_phone: Some("***1234".to_string()),
+            save_browser_offered: Some(true),
+        };
+        let direct_err: anyhow::Error = TwoFactorRequiredError { challenge }.into();
+        let direct_json = two_factor_json_error(&direct_err).expect("should serialize");
+        assert_eq!(direct_json["error"]["code"], "two_factor_required");
+        assert_eq!(
+            direct_json["error"]["details"]["verification_method"],
+            "sms"
+        );
+        assert_eq!(
+            direct_json["error"]["details"]["save_browser_offered"],
+            true
+        );
+
+        let mapped = HilanProvider::map_error("attendance_calendar_failed", direct_err);
+        let wrapped = provider_error(mapped);
+        let wrapped_json = two_factor_json_error(&wrapped).expect("should preserve ProviderError");
+        assert_eq!(wrapped_json["error"]["code"], "two_factor_required");
+
+        let partial_commit = ProviderError::new(
+            "attendance_fix_partial_commit",
+            "partial commit while fixing 2026-04-09",
+        )
+        .with_details(serde_json::json!({
+            "partial_commit": {
+                "completed_steps": [{"key": "clear_error", "outcome": "committed", "label": "clear error"}],
+                "failed_step": {"key": "load_calendar_context", "outcome": "failed_rejected", "label": "reload"},
+                "remaining_steps": [],
+            },
+            "two_factor_required": {
+                "verification_method": "sms",
+                "save_browser_offered": true,
+                "action": "Run `shaon auth` in an interactive terminal to complete verification.",
+            },
+        }));
+        let partial_wrapped = provider_error(partial_commit);
+        assert!(partial_wrapped.to_string().contains("shaon auth"));
+        assert!(partial_wrapped.source().is_none());
+        let partial_json =
+            two_factor_json_error(&partial_wrapped).expect("should serialize partial commit 2FA");
+        assert_eq!(
+            partial_json["error"]["code"],
+            "attendance_fix_partial_commit"
+        );
+        assert!(partial_json["error"]["details"]["partial_commit"].is_object());
+        assert_eq!(
+            partial_json["error"]["details"]["two_factor_required"]["verification_method"],
+            "sms"
+        );
+    }
+
+    #[test]
+    fn merge_verification_challenge_carries_omitted_offer_and_clears_explicit_false() {
+        let initial = VerificationChallenge {
+            method: VerificationMethod::Sms,
+            code: Some(21),
+            cell_phone: Some("***1234".to_string()),
+            save_browser_offered: Some(true),
+        };
+
+        // Omitted offer (None) preserves the earlier offer.
+        let omitted = VerificationChallenge {
+            method: VerificationMethod::None,
+            code: Some(22),
+            cell_phone: None,
+            save_browser_offered: None,
+        };
+        let merged_omitted = merge_verification_challenge(&initial, omitted);
+        assert_eq!(merged_omitted.method, VerificationMethod::Sms);
+        assert_eq!(merged_omitted.code, Some(22));
+        assert_eq!(merged_omitted.cell_phone.as_deref(), Some("***1234"));
+        assert_eq!(merged_omitted.save_browser_offered, Some(true));
+        assert!(merged_omitted.is_save_browser_offered());
+
+        // Explicit false clears the earlier offer.
+        let withdrawn = VerificationChallenge {
+            method: VerificationMethod::None,
+            code: Some(22),
+            cell_phone: None,
+            save_browser_offered: Some(false),
+        };
+        let merged_withdrawn = merge_verification_challenge(&initial, withdrawn);
+        assert_eq!(merged_withdrawn.method, VerificationMethod::Sms);
+        assert_eq!(merged_withdrawn.code, Some(22));
+        assert_eq!(merged_withdrawn.cell_phone.as_deref(), Some("***1234"));
+        assert_eq!(merged_withdrawn.save_browser_offered, Some(false));
+        assert!(!merged_withdrawn.is_save_browser_offered());
     }
 
     #[test]

@@ -124,23 +124,41 @@ fn partial_commit_error(
     source: anyhow::Error,
 ) -> ProviderError {
     let message = format!(
-        "partial commit while fixing {}: {} step(s) committed, then '{}' failed: {}",
+        "partial commit while fixing {}: {} step(s) committed, then '{}' failed: {:#}",
         date.strftime("%Y-%m-%d"),
         completed.len(),
         failed.label,
         source,
     );
 
-    ProviderError::new("attendance_fix_partial_commit", message).with_details(serde_json::json!({
+    let mut details = serde_json::json!({
         "partial_commit": {
             "date": date.strftime("%Y-%m-%d").to_string(),
             "desired_type_code": desired_type_code,
             "completed_steps": completed,
             "failed_step": failed,
             "remaining_steps": remaining,
-            "source": source.to_string(),
+            "source": format!("{source:#}"),
         }
-    }))
+    });
+
+    if let Some(two_factor) = source
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::client::TwoFactorRequiredError>())
+    {
+        if let Some(map) = details.as_object_mut() {
+            map.insert(
+                "two_factor_required".to_string(),
+                serde_json::json!({
+                    "verification_method": two_factor.challenge.method,
+                    "save_browser_offered": two_factor.challenge.is_save_browser_offered(),
+                    "action": "Run `shaon auth` in an interactive terminal to complete verification.",
+                }),
+            );
+        }
+    }
+
+    ProviderError::new("attendance_fix_partial_commit", message).with_details(details)
 }
 
 impl HilanProvider {
@@ -218,11 +236,36 @@ impl HilanProvider {
         preview
     }
 
-    fn provider_error(code: &'static str, err: anyhow::Error) -> ProviderError {
+    /// Map a provider-layer `anyhow::Error` into a structured [`ProviderError`],
+    /// preserving well-known error codes such as `two_factor_required`.
+    pub fn map_error(code: &'static str, err: anyhow::Error) -> ProviderError {
+        if let Some(two_factor) = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::client::TwoFactorRequiredError>())
+        {
+            return ProviderError::new("two_factor_required", two_factor.to_string()).with_details(
+                serde_json::json!({
+                    "verification_method": two_factor.challenge.method,
+                    "save_browser_offered": two_factor.challenge.is_save_browser_offered(),
+                    "action": "Run `shaon auth` in an interactive terminal to complete verification.",
+                }),
+            );
+        }
         ProviderError::new(code, err.to_string())
     }
 
+    fn provider_error(code: &'static str, err: anyhow::Error) -> ProviderError {
+        Self::map_error(code, err)
+    }
+
     fn attendance_write_error(default_code: &'static str, err: anyhow::Error) -> ProviderError {
+        if err
+            .chain()
+            .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
+        {
+            return Self::map_error(default_code, err);
+        }
+
         let message = err.to_string();
         let code = if message.contains("outcome unknown") {
             match default_code {
@@ -910,5 +953,51 @@ mod tests {
         assert_eq!(cleared.exit_time, submit.exit_time);
         assert_eq!(cleared.comment, submit.comment);
         assert!(!cleared.default_work_day);
+    }
+
+    #[test]
+    fn partial_commit_error_preserves_two_factor_recovery_metadata() {
+        let date = Date::new(2026, 4, 9).unwrap();
+        let completed = vec![PartialCommitStep {
+            key: "clear_error",
+            label: "clear the Hilan error via the error wizard",
+            committed: true,
+            outcome: PartialCommitOutcome::Committed,
+            provider_debug: None,
+        }];
+        let failed = PartialCommitStep::failed(
+            "load_calendar_context",
+            "reload the calendar submit context after clearing the error",
+            PartialCommitOutcome::FailedRejected,
+        );
+        let source = anyhow::Error::new(crate::client::TwoFactorRequiredError {
+            challenge: crate::client::VerificationChallenge {
+                method: crate::client::VerificationMethod::Sms,
+                code: Some(21),
+                cell_phone: Some("***1234".to_string()),
+                save_browser_offered: Some(true),
+            },
+        })
+        .context("load calendar submit context after clearing error");
+
+        let err = partial_commit_error(
+            date,
+            Some(WORK_FROM_HOME_TYPE_CODE),
+            &completed,
+            failed,
+            &[],
+            source,
+        );
+
+        assert_eq!(err.code, "attendance_fix_partial_commit");
+        let details = err.details.expect("details present");
+        assert!(details.get("partial_commit").is_some());
+        let two_factor = &details["two_factor_required"];
+        assert_eq!(two_factor["verification_method"], "sms");
+        assert_eq!(two_factor["save_browser_offered"], true);
+        assert!(two_factor["action"]
+            .as_str()
+            .unwrap()
+            .contains("shaon auth"));
     }
 }

@@ -988,7 +988,10 @@ impl ShaonMcpServer {
                         .password_protected_payslip_bytes(month)
                         .await
                         .map_err(|err| {
-                            ToolError::new("payslip_download_failed", err.to_string())
+                            ToolError::from(HilanProvider::map_error(
+                                "payslip_download_failed",
+                                err,
+                            ))
                         })?;
                     Ok(document_response(key, None, Some(&bytes), bytes.len()))
                 }
@@ -1042,7 +1045,10 @@ impl ShaonMcpServer {
                         .password_protected_form106_bytes(year)
                         .await
                         .map_err(|err| {
-                            ToolError::new("form106_download_failed", err.to_string())
+                            ToolError::from(HilanProvider::map_error(
+                                "form106_download_failed",
+                                err,
+                            ))
                         })?;
                     Ok(document_response(key, None, Some(&bytes), bytes.len()))
                 }
