@@ -427,6 +427,7 @@ async fn read_calendar_with_fields(
     let has_real_data = days.iter().any(|d| {
         d.entry_time.is_some()
             || d.exit_time.is_some()
+            || d.total_hours.is_some()
             || d.attendance_type.is_some()
             || d.has_error
     });
@@ -783,9 +784,7 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
         .days
         .iter()
         .filter(|day| {
-            day.entry_time.is_some()
-                && day.exit_time.is_none()
-                && day.source == hr_core::AttendanceSource::UserReported
+            day.total_hours.is_some() && day.source == hr_core::AttendanceSource::UserReported
         })
         .map(|day| calendar_selected_day_value(day.date))
         .collect();
@@ -817,7 +816,9 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
     {
         Ok(response) => response,
         Err(_) => {
-            tracing::warn!("optional attendance exit lookup failed; exit times left empty");
+            tracing::warn!(
+                "optional attendance detail lookup failed; entry and exit times left empty"
+            );
             return Ok(calendar);
         }
     };
@@ -830,17 +831,15 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
         .map(|(_, content)| content)
         .collect::<Vec<_>>()
         .join("\n");
-    merge_status_exits(&mut calendar, &html);
+    merge_status_details(&mut calendar, &html);
     Ok(calendar)
 }
 
-fn merge_status_exits(calendar: &mut MonthCalendar, html: &str) {
+fn merge_status_details(calendar: &mut MonthCalendar, html: &str) {
     let document = Html::parse_document(html);
     let row_selector = Selector::parse("tr").expect("valid table row selector");
     for day in calendar.days.iter_mut().filter(|day| {
-        day.entry_time.is_some()
-            && day.exit_time.is_none()
-            && day.source == hr_core::AttendanceSource::UserReported
+        day.total_hours.is_some() && day.source == hr_core::AttendanceSource::UserReported
     }) {
         let day_prefix = day_field_prefix(&calendar.employee_id, day.date);
         let outer_prefix = format!("{}_row_", day_prefix.replace('$', "_"));
@@ -922,10 +921,8 @@ fn merge_status_exits(calendar: &mut MonthCalendar, html: &str) {
         }
         pairs.sort();
         pairs.dedup();
-        if !invalid
-            && pairs.len() == 1
-            && normalized_time(day.entry_time.as_deref()) == Some(pairs[0].0.clone())
-        {
+        if !invalid && pairs.len() == 1 {
+            day.entry_time = Some(pairs[0].0.clone());
             day.exit_time = Some(pairs[0].1.clone());
         }
     }
@@ -1304,12 +1301,14 @@ fn parse_calendar_grid(document: &Html, month: Date) -> Vec<CalendarDay> {
             .attr("title")
             .map(str::trim)
             .filter(|t| !t.is_empty());
-        let mut entry_time = title_value
+        // Visual title and cDM are duration/total-hours displays, not entry
+        // controls. Detail rows merged later provide actual entry/exit times.
+        let mut total_hours = title_value
             .filter(|title| is_time_pattern(title))
             .map(ToOwned::to_owned);
 
         // If title is not a time, it's an attendance type name
-        if entry_time.is_none() {
+        if total_hours.is_none() {
             if let Some(title) = title_value {
                 if !is_time_pattern(title) {
                     attendance_type = Some(title.to_string());
@@ -1317,8 +1316,8 @@ fn parse_calendar_grid(document: &Html, month: Date) -> Vec<CalendarDay> {
             }
         }
 
-        if entry_time.is_none() {
-            entry_time = message_text
+        if total_hours.is_none() {
+            total_hours = message_text
                 .as_deref()
                 .filter(|text| is_time_pattern(text))
                 .map(ToOwned::to_owned);
@@ -1352,9 +1351,11 @@ fn parse_calendar_grid(document: &Html, month: Date) -> Vec<CalendarDay> {
             }
         }
 
-        // If we have a clock-in time but no attendance type, it's a work day
+        // A duration-only cell is still a user-reported work day. Never let
+        // auto-fill infer that it is empty and write over it.
+        let entry_time = None;
         let exit_time = None;
-        if entry_time.is_some() && attendance_type.is_none() {
+        if total_hours.is_some() && attendance_type.is_none() {
             attendance_type = Some(LABEL_WORK_DAY.to_string());
         }
 
@@ -1374,7 +1375,7 @@ fn parse_calendar_grid(document: &Html, month: Date) -> Vec<CalendarDay> {
             entry_time,
             exit_time,
             attendance_type,
-            total_hours: None,
+            total_hours,
             source,
         });
     }
@@ -3246,7 +3247,8 @@ mod tests {
             .find(|day| day.date == Date::new(2025, 11, 2).unwrap())
             .expect("day 2025-11-02");
 
-        assert_eq!(day.entry_time.as_deref(), Some("6:55"));
+        assert_eq!(day.entry_time, None);
+        assert_eq!(day.total_hours.as_deref(), Some("6:55"));
         assert_eq!(day.attendance_type.as_deref(), Some("work day"));
         assert_eq!(day.source, hr_core::AttendanceSource::UserReported);
         assert!(day.is_reported());
@@ -3254,17 +3256,17 @@ mod tests {
     }
 
     #[test]
-    fn status_exits_match_reversed_indexed_days_without_changing_entries() {
+    fn status_details_match_reversed_indexed_days_and_keep_totals() {
         fn day(day: i8, entry: &str) -> CalendarDay {
             CalendarDay {
                 date: Date::new(2026, 12, day).unwrap(),
                 day_name: String::new(),
                 has_error: false,
                 error_message: None,
-                entry_time: Some(entry.to_string()),
+                entry_time: None,
                 exit_time: None,
                 attendance_type: Some(LABEL_WORK_DAY.to_string()),
-                total_hours: Some("unchanged".to_string()),
+                total_hours: Some(entry.to_string()),
                 source: hr_core::AttendanceSource::UserReported,
             }
         }
@@ -3288,11 +3290,14 @@ mod tests {
             selected_day(2, "09:00:00", "18:00:00"),
             selected_day(1, "09:00", "17:45")
         );
-        merge_status_exits(&mut calendar, &html);
-        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        merge_status_details(&mut calendar, &html);
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("09:00"));
         assert_eq!(calendar.days[0].exit_time.as_deref(), Some("17:45"));
-        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("unchanged"));
+        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[1].entry_time.as_deref(), Some("09:00"));
         assert_eq!(calendar.days[1].exit_time.as_deref(), Some("18:00"));
+        assert_eq!(calendar.days[1].total_hours.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[2].entry_time, None);
         assert_eq!(calendar.days[2].exit_time, None);
 
         let mut ambiguous = MonthCalendar {
@@ -3304,8 +3309,10 @@ mod tests {
             selected_day(1, "09:00", "17:45"),
             selected_day(1, "09:00", "18:00")
         );
-        merge_status_exits(&mut ambiguous, &html);
+        merge_status_details(&mut ambiguous, &html);
+        assert_eq!(ambiguous.days[0].entry_time, None);
         assert_eq!(ambiguous.days[0].exit_time, None);
+        assert_eq!(ambiguous.days[0].total_hours.as_deref(), Some("9:00"));
 
         let split = selected_day(1, "09:00", "18:00")
             .replace(r#"value="18:00""#, r#"value="""#)
@@ -3314,7 +3321,8 @@ mod tests {
             days: vec![day(1, "9:00")],
             ..ambiguous
         };
-        merge_status_exits(&mut split_calendar, &split);
+        merge_status_details(&mut split_calendar, &split);
+        assert_eq!(split_calendar.days[0].entry_time, None);
         assert_eq!(split_calendar.days[0].exit_time, None);
 
         let duplicate_exit = selected_day(1, "09:00", "18:00").replace(
@@ -3325,7 +3333,8 @@ mod tests {
             days: vec![day(1, "9:00")],
             ..split_calendar
         };
-        merge_status_exits(&mut duplicate_calendar, &duplicate_exit);
+        merge_status_details(&mut duplicate_calendar, &duplicate_exit);
+        assert_eq!(duplicate_calendar.days[0].entry_time, None);
         assert_eq!(duplicate_calendar.days[0].exit_time, None);
 
         let duplicate_date = selected_day(1, "09:00", "18:00").replace(
@@ -3336,7 +3345,8 @@ mod tests {
             days: vec![day(1, "9:00")],
             ..duplicate_calendar
         };
-        merge_status_exits(&mut duplicate_date_calendar, &duplicate_date);
+        merge_status_details(&mut duplicate_date_calendar, &duplicate_date);
+        assert_eq!(duplicate_date_calendar.days[0].entry_time, None);
         assert_eq!(duplicate_date_calendar.days[0].exit_time, None);
     }
 
@@ -3386,16 +3396,106 @@ mod tests {
         "#;
         let month = Date::new(2026, 4, 1).unwrap();
 
-        let days = parse_calendar_html(html, month).expect("parse selected day detail");
-        let day = days
+        let mut days = parse_calendar_html(html, month).expect("parse selected day detail");
+        let calendar = MonthCalendar {
+            month,
+            employee_id: "460627".to_string(),
+            days: std::mem::take(&mut days),
+        };
+        let day = calendar
+            .days
             .iter()
             .find(|day| day.date == Date::new(2026, 4, 26).unwrap())
             .expect("day 2026-04-26");
 
-        assert_eq!(day.entry_time.as_deref(), Some("09:00"));
+        assert_eq!(
+            day.entry_time.as_deref(),
+            Some("09:00"),
+            "visual duration must not erase real grid entry"
+        );
         assert_eq!(day.exit_time.as_deref(), Some("18:00"));
+        assert_eq!(day.total_hours.as_deref(), Some("9:00"));
         assert_eq!(day.attendance_type.as_deref(), Some("work from home"));
         assert_eq!(day.source, hr_core::AttendanceSource::UserReported);
+    }
+
+    #[tokio::test]
+    async fn duration_only_visual_day_is_already_filled_for_auto_fill() {
+        let html = r#"
+            <table><tr><td class="cDIES" Days="9441" aria-label="6">
+            <table><tr><td class="dTS">6</td></tr><tr><td class="calendarMessageCell">
+            <div class="cDM">05:55</div></td></tr></table></td></tr></table>
+        "#;
+        let month = Date::new(2025, 11, 1).unwrap();
+        let calendar = MonthCalendar {
+            month,
+            employee_id: "460627".to_string(),
+            days: parse_calendar_html(html, month).expect("parse real visual calendar"),
+        };
+        let calendar = hr_core::MonthCalendar::from(calendar);
+        let result = hr_core::use_cases::auto_fill(
+            &mut NoWriteProvider,
+            &calendar,
+            hr_core::use_cases::AutoFillOptions {
+                type_code: Some("0".to_string()),
+                type_display: "work day".to_string(),
+                hours: Some(("09:00".to_string(), "18:00".to_string())),
+                project: None,
+                include_weekends: false,
+                mode: hr_core::WriteMode::Execute,
+                max_days: 5,
+                today: Date::new(2025, 11, 6).unwrap(),
+            },
+        )
+        .await
+        .expect("duration-only day must not be written");
+        assert!(result.filled.is_empty());
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(
+            result.skipped[0].reason, "already_filled",
+            "real parser must preserve reported duration-only days"
+        );
+    }
+
+    struct NoWriteProvider;
+
+    #[async_trait::async_trait]
+    impl hr_core::AttendanceProvider for NoWriteProvider {
+        async fn identity(&mut self) -> Result<hr_core::UserIdentity, hr_core::ProviderError> {
+            unimplemented!()
+        }
+        async fn month_calendar(
+            &mut self,
+            _month: Date,
+        ) -> Result<hr_core::MonthCalendar, hr_core::ProviderError> {
+            unimplemented!()
+        }
+        async fn attendance_types(
+            &mut self,
+        ) -> Result<Vec<hr_core::AttendanceType>, hr_core::ProviderError> {
+            unimplemented!()
+        }
+        async fn fix_targets(
+            &mut self,
+            _month: Date,
+        ) -> Result<Vec<hr_core::FixTarget>, hr_core::ProviderError> {
+            unimplemented!()
+        }
+        async fn submit_day(
+            &mut self,
+            _change: &hr_core::AttendanceChange,
+            _mode: hr_core::WriteMode,
+        ) -> Result<hr_core::WritePreview, hr_core::ProviderError> {
+            panic!("duration-only reported day must not be submitted")
+        }
+        async fn fix_day(
+            &mut self,
+            _target: &hr_core::FixTarget,
+            _change: &hr_core::AttendanceChange,
+            _mode: hr_core::WriteMode,
+        ) -> Result<hr_core::WritePreview, hr_core::ProviderError> {
+            unimplemented!()
+        }
     }
 
     #[test]
