@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-13
 ### Fixed
 - Auto-fill stops after an unknown attendance save outcome and reports completed and failed days instead of attempting later dates.
 - Attendance writes reload the selected calendar row and confirm its saved entry, exit and project values; an unconfirmed save returns an error without retrying the write.
+
 
 ## [0.14.0] - 2026-12-13
 ### Added
