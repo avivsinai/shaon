@@ -17,3 +17,8 @@ updates:
       interval: "weekly"
     reviewers:
       - "avivsinai"
+
+  - package-ecosystem: "npm"
+    directory: "/.github/skild"
+    schedule:
+      interval: "weekly"
