@@ -803,7 +803,7 @@ async fn auto_fill_dry_run_with_project_validates_and_fails_fast() {
                 return Err(ProviderError::new("attendance_submit_failed", msg.clone()));
             }
             let preview: WritePreview = toml::from_str(
-                "executed = false\nsummary = 'dry run'\n[provider_debug]\nproject = '1001 - alpha'\n",
+                "executed = false\nsummary = 'dry run'\n[provider_debug]\nproject = '1001 - alpha'\nproject_id = '1001'\n",
             )
             .expect("parse preview");
             Ok(WritePreview {
@@ -1034,4 +1034,26 @@ async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_o
         .map(|(_, _, p)| p.as_deref())
         .collect();
     assert_eq!(exec_projects, vec![Some("1001"), Some("1001")]);
+
+    // 3. Preview missing project_id must fail with missing_project_id (both DryRun and Execute)
+    let mut missing_id_provider = RecordingProvider::new(MonthCalendar {
+        month: Date::new(2026, 4, 1).unwrap(),
+        employee_id: "e-5".to_string(),
+        days: Vec::new(),
+    });
+    let err = fill_range(
+        &mut missing_id_provider,
+        day1,
+        day1,
+        FillRangeOptions {
+            attendance_type_code: Some("120".to_string()),
+            hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: Some("alpha".to_string()),
+            include_weekends: false,
+            mode: WriteMode::DryRun,
+        },
+    )
+    .await
+    .expect_err("missing project_id on preview must fail");
+    assert_eq!(err.code, "missing_project_id");
 }

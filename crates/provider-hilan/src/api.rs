@@ -350,7 +350,7 @@ fn distinct_project_ids<'a>(matches: &[&'a ProjectItem]) -> Vec<&'a str> {
     let mut seen = BTreeSet::new();
     let mut ids = Vec::new();
     for item in matches {
-        if seen.insert(item.id.to_ascii_lowercase()) {
+        if seen.insert(item.id.as_str()) {
             ids.push(item.id.as_str());
         }
     }
@@ -367,17 +367,30 @@ fn select_project(
     let may_be_truncated = items.len() >= page_limit;
 
     // 1. Exact project ID match is unambiguous regardless of autocomplete truncation.
-    let exact_id_matches: Vec<&ProjectItem> = items
-        .iter()
-        .filter(|p| p.id.eq_ignore_ascii_case(needle))
-        .collect();
-    let exact_id_distinct = distinct_project_ids(&exact_id_matches);
-    if exact_id_distinct.len() == 1 {
-        return Ok(exact_id_matches[0].clone());
+    //    Pinned IDs require an exact case-sensitive match.
+    let exact_case_id_matches: Vec<&ProjectItem> =
+        items.iter().filter(|p| p.id == needle).collect();
+    if distinct_project_ids(&exact_case_id_matches).len() == 1 {
+        return Ok(exact_case_id_matches[0].clone());
     }
 
     if exact_id_only {
         anyhow::bail!("Pinned project ID '{needle}' was not returned by Hilanet.");
+    }
+
+    let ci_id_matches: Vec<&ProjectItem> = items
+        .iter()
+        .filter(|p| p.id.eq_ignore_ascii_case(needle))
+        .collect();
+    if !ci_id_matches.is_empty() {
+        let distinct = distinct_project_ids(&ci_id_matches);
+        if distinct.len() == 1 {
+            return Ok(ci_id_matches[0].clone());
+        }
+        anyhow::bail!(
+            "Multiple projects match ID '{needle}' with different casing (IDs: {}). Pass the exact project ID.",
+            distinct.join(", ")
+        );
     }
 
     // 2. Exact full display name match: reject multiple distinct IDs, and reject
@@ -563,11 +576,40 @@ mod tests {
             select_project("alp", &items, 20, false).expect_err("ambiguous prefix must fail");
         assert!(ambig.to_string().contains("No exact project match"));
 
-        // exact_id_only rejects name/suffix matches even when unique
+        // exact_id_only rejects name/suffix matches and requires case-sensitive ID match
         let exact_only_err = select_project("alpha", &items, 20, true)
             .expect_err("exact_id_only must reject name match");
         assert!(exact_only_err.to_string().contains("Pinned project ID"));
         assert_eq!(select_project("1001", &items, 20, true).unwrap().id, "1001");
+
+        let case_items = vec![ProjectItem {
+            id: "aB".to_string(),
+            name: "aB - case".to_string(),
+        }];
+        assert!(
+            select_project("Ab", &case_items, 20, true).is_err(),
+            "pinned exact ID must be case-sensitive"
+        );
+        assert_eq!(
+            select_project("Ab", &case_items, 20, false).unwrap().id,
+            "aB",
+            "unpinned lookup allows case-insensitive ID match when unique"
+        );
+
+        let dup_case_ids = vec![
+            ProjectItem {
+                id: "Ab".to_string(),
+                name: "shared".to_string(),
+            },
+            ProjectItem {
+                id: "aB".to_string(),
+                name: "shared".to_string(),
+            },
+        ];
+        assert!(
+            select_project("shared", &dup_case_ids, 20, false).is_err(),
+            "distinct IDs differing only by case must be rejected on exact name"
+        );
 
         // Multiple distinct IDs sharing the exact same display name must fail
         let dup_name = vec![

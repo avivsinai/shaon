@@ -194,6 +194,23 @@ pub async fn build_overview<P: AttendanceProvider>(
     })
 }
 
+fn require_preview_project_id(preview: &WritePreview, date: Date) -> Result<String, ProviderError> {
+    preview
+        .debug_field("project_id")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ProviderError::new(
+                "missing_project_id",
+                format!(
+                    "Preview for {} did not return a resolved project_id.",
+                    date.strftime("%Y-%m-%d")
+                ),
+            )
+        })
+}
+
 /// Preflight every candidate day with `DryRun` and pin one canonical `project_id`
 /// before any `Execute` write. Returns `(effective_project, exact_id_only)`.
 async fn preflight_and_pin_project<P: AttendanceProvider>(
@@ -211,22 +228,21 @@ async fn preflight_and_pin_project<P: AttendanceProvider>(
         let preview = provider
             .submit_day(&preflight_change, WriteMode::DryRun)
             .await?;
-        if let Some(resolved_id) = preview.debug_field("project_id") {
-            match &pinned_id {
-                None => pinned_id = Some(resolved_id.to_string()),
-                Some(existing) if existing != resolved_id => {
-                    return Err(ProviderError::new(
-                        "ambiguous_range_project",
-                        format!(
-                            "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
-                            resolved_id,
-                            date.strftime("%Y-%m-%d"),
-                            existing,
-                        ),
-                    ));
-                }
-                Some(_) => {}
+        let resolved_id = require_preview_project_id(&preview, *date)?;
+        match &pinned_id {
+            None => pinned_id = Some(resolved_id),
+            Some(existing) if existing != &resolved_id => {
+                return Err(ProviderError::new(
+                    "ambiguous_range_project",
+                    format!(
+                        "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                        resolved_id,
+                        date.strftime("%Y-%m-%d"),
+                        existing,
+                    ),
+                ));
             }
+            Some(_) => {}
         }
     }
     match pinned_id {
@@ -277,22 +293,21 @@ pub async fn fill_range<P: AttendanceProvider>(
                 exact,
             );
             let preview = provider.submit_day(&change, WriteMode::DryRun).await?;
-            if let Some(resolved_id) = preview.debug_field("project_id") {
-                match &pinned_id {
-                    None => pinned_id = Some(resolved_id.to_string()),
-                    Some(existing) if existing != resolved_id => {
-                        return Err(ProviderError::new(
-                            "ambiguous_range_project",
-                            format!(
-                                "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
-                                resolved_id,
-                                current.strftime("%Y-%m-%d"),
-                                existing,
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
+            let resolved_id = require_preview_project_id(&preview, current)?;
+            match &pinned_id {
+                None => pinned_id = Some(resolved_id),
+                Some(existing) if existing != &resolved_id => {
+                    return Err(ProviderError::new(
+                        "ambiguous_range_project",
+                        format!(
+                            "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                            resolved_id,
+                            current.strftime("%Y-%m-%d"),
+                            existing,
+                        ),
+                    ));
                 }
+                Some(_) => {}
             }
             previews.push(preview);
         }
@@ -588,10 +603,21 @@ pub async fn auto_fill<P: AttendanceProvider>(
             // Validate project resolution during dry-run preview, pinning the
             // first day's project ID so preview matches `--execute` behavior.
             let preview = provider.submit_day(&change, WriteMode::DryRun).await?;
-            if let Some(resolved_id) = preview.debug_field("project_id") {
-                if dry_run_pinned_id.is_none() {
-                    dry_run_pinned_id = Some(resolved_id.to_string());
+            let resolved_id = require_preview_project_id(&preview, change.date)?;
+            match &dry_run_pinned_id {
+                None => dry_run_pinned_id = Some(resolved_id),
+                Some(existing) if existing != &resolved_id => {
+                    return Err(ProviderError::new(
+                        "ambiguous_range_project",
+                        format!(
+                            "Project resolved to '{}' on {} instead of pinned ID '{}'; aborted before writing.",
+                            resolved_id,
+                            change.date.strftime("%Y-%m-%d"),
+                            existing,
+                        ),
+                    ));
                 }
+                Some(_) => {}
             }
             let resolved = preview
                 .debug_field("project")

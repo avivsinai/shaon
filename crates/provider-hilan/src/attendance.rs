@@ -129,6 +129,8 @@ struct ParsedCalendarReportRow {
     symbol_code: Option<String>,
     symbol_name: Option<String>,
     is_absence: bool,
+    symbol_explicitly_selected: bool,
+    matches_target_scope: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2353,22 +2355,21 @@ fn parse_calendar_existing_reports_checked(
     let mut all_symbol_matched = true;
 
     for dom_row in dom_rows {
-        let matching_indices: Vec<usize> = dom_row
-            .symbol_code
-            .as_deref()
-            .map(|dom_sym| {
-                data_rows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, row)| {
-                        (!used[idx]
-                            && row.symbol.as_ref().and_then(|s| s.first.as_deref())
-                                == Some(dom_sym))
-                        .then_some(idx)
-                    })
-                    .collect()
+        if !dom_row.symbol_explicitly_selected || !dom_row.matches_target_scope {
+            all_symbol_matched = false;
+        }
+        // Preserve `main`'s pairing rule (including `None == None` for blank
+        // rows) separately from `reports_verified`.
+        let matching_indices: Vec<usize> = data_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                (!used[idx]
+                    && dom_row.symbol_code.as_deref()
+                        == row.symbol.as_ref().and_then(|s| s.first.as_deref()))
+                .then_some(idx)
             })
-            .unwrap_or_default();
+            .collect();
         let match_idx = match matching_indices.as_slice() {
             [only] => Some(*only),
             [first, ..] => {
@@ -2443,6 +2444,12 @@ fn parse_calendar_report_rows_from_dom(
     let option_selector =
         Selector::parse("option").map_err(|e| anyhow!("selector parse error: {e}"))?;
 
+    let expected_row_prefix = format!(
+        "RG_Days_{}_{:04}_{:02}_EmployeeReports_row_",
+        employee_id,
+        date.year(),
+        date.month()
+    );
     let mut rows = Vec::new();
     for row in document.select(&row_selector) {
         let Some(row_id) = row.value().attr("id") else {
@@ -2454,14 +2461,29 @@ fn parse_calendar_report_rows_from_dom(
         let Some(select) = row.select(&select_selector).next() else {
             continue;
         };
-        let selected = select
+        let explicit_selected = select
             .select(&option_selector)
             .find(|option| option.value().attr("selected").is_some())
             .or_else(|| {
+                // Hilanet's calendar grid also records the server-selected symbol
+                // in the enclosing `<td>`'s `ov="..."` attribute when omitting
+                // `selected="selected"` on the default `<option>`.
+                let td_ov = select
+                    .parent()
+                    .and_then(scraper::ElementRef::wrap)
+                    .and_then(|td| td.value().attr("ov"))
+                    .map(str::trim)
+                    .filter(|ov| !ov.is_empty())?;
                 select
                     .select(&option_selector)
-                    .find(|option| option.value().attr("value").is_some_and(|v| !v.is_empty()))
+                    .find(|option| option.value().attr("value") == Some(td_ov))
             });
+        let symbol_explicitly_selected = explicit_selected.is_some();
+        let selected = explicit_selected.or_else(|| {
+            select
+                .select(&option_selector)
+                .find(|option| option.value().attr("value").is_some_and(|v| !v.is_empty()))
+        });
         let symbol_code = selected
             .as_ref()
             .and_then(|option| option.value().attr("value"))
@@ -2482,6 +2504,8 @@ fn parse_calendar_report_rows_from_dom(
             symbol_code,
             symbol_name,
             is_absence,
+            symbol_explicitly_selected,
+            matches_target_scope: row_id.contains(&expected_row_prefix),
         });
     }
 
@@ -3221,6 +3245,72 @@ mod tests {
             rows.contains("row_0_0"),
             "form-free updatePanel delta must extract ProjectForView picker row"
         );
+    }
+
+    #[test]
+    fn parse_calendar_existing_reports_checked_pairs_blank_rows_and_enforces_selection_and_scope() {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let row_data = serde_json::json!([
+            {
+                "ID": "obj-481",
+                "IsRange": false,
+                "EmployeeId": 27,
+                "ReportDate": "/Date(1775768400000)/",
+                "IsReportDeleted": false,
+                "Symbol": { "First": "481", "Second": "vacation" }
+            },
+            {
+                "ID": "obj-blank",
+                "IsRange": false,
+                "EmployeeId": 27,
+                "ReportDate": "/Date(1775768400000)/",
+                "IsReportDeleted": false,
+                "Symbol": null
+            }
+        ]);
+        let escaped = serde_json::to_string(&row_data.to_string()).unwrap();
+        let escaped = escaped.trim_matches('"');
+        let script = format!(
+            r#"<script>$create(HReportsGridRowBehavior, {{"RowData":"{escaped}","RowDate":"2026-4-10"}});</script>"#
+        );
+
+        // 1. DOM [blank (explicitly selected), 481] vs server [481, blank]:
+        //    each DOM row must pair with its own symbol (None==None, 481==481).
+        let html = format!(
+            r#"<table>
+                <tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_0">
+                    <td><select><option selected="selected" value=""></option><option value="481" isabsencesymbol="true">vacation</option></select></td>
+                </tr>
+                <tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_1">
+                    <td><select><option value=""></option><option selected="selected" value="481" isabsencesymbol="true">vacation</option></select></td>
+                </tr>
+            </table>{script}"#
+        );
+        let (reports, verified) =
+            parse_calendar_existing_reports_checked(&html, "460627", date).unwrap();
+        assert!(verified);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].object_id, "obj-blank");
+        assert_eq!(reports[1].object_id, "obj-481");
+        assert!(reports[1].is_absence);
+
+        // 2. Guessed symbol (no <option selected>) must NOT mark verified=true
+        let unguessed_html = format!(
+            r#"<table>
+                <tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_0">
+                    <td><select><option value="481" isabsencesymbol="true">vacation</option></select></td>
+                </tr>
+            </table>{script}"#
+        );
+        let (_, verified_no_selected) =
+            parse_calendar_existing_reports_checked(&unguessed_html, "460627", date).unwrap();
+        assert!(!verified_no_selected);
+
+        // 3. Row belonging to a different employee must NOT mark verified=true
+        let wrong_emp_html = html.replace("RG_Days_460627_2026_04", "RG_Days_999999_2026_04");
+        let (_, verified_wrong_emp) =
+            parse_calendar_existing_reports_checked(&wrong_emp_html, "460627", date).unwrap();
+        assert!(!verified_wrong_emp);
     }
 
     #[test]

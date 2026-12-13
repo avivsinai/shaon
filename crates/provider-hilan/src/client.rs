@@ -5291,14 +5291,14 @@ mod tests {
         let initial_grid = calendar_selection_html(employee_id, date, true, employee_short_id);
         // Grid-shaped delete response with corrupted/missing RowData -> parses as
         // empty & unverified; must NOT be counted as confirmed delete or followed by save.
-        let unparseable_grid = format!(
+        let unparsable_grid = format!(
             "<table><tr id=\"ctl00_mp_RG_Days_{employee_id}_2026_04_EmployeeReports_row_0_0\"><td>broken</td></tr></table>"
         );
 
         let (base_url, handle, recorded) = spawn_test_server(vec![
             http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
             async_delta_response(&[("updatePanel", "calendarGrid", &initial_grid)]),
-            async_delta_response(&[("updatePanel", "calendarGrid", &unparseable_grid)]),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unparsable_grid)]),
         ]);
 
         let client = build_test_client(base_url, true);
