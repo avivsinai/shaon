@@ -134,31 +134,94 @@ impl std::fmt::Display for AttendanceSubmitOutcomeUnknown {
 
 impl std::error::Error for AttendanceSubmitOutcomeUnknown {}
 
+// A row slot is reusable. Confirm the DOM control values against the unique
+// server record for the selected day before treating a save as committed.
 fn parse_saved_grid_values(
     html: &str,
     employee_id: &str,
     date: Date,
     row_name: &str,
-) -> Result<(Option<String>, Option<String>, Option<String>)> {
+) -> Result<(ParsedCalendarReportRow, CalendarExistingReport)> {
     let rows = parse_calendar_report_rows_from_dom(html, employee_id, date)?;
-    let row = rows
+    let mut matches = rows
         .iter()
-        .find(|row| {
-            extract_request_row_name(&row.row_name) == row_name
-                && row.matches_target_scope
-                && row.symbol_code.is_some()
-        })
-        .ok_or_else(|| {
-            anyhow!(
-                "calendar save read-back for {} has no saved DOM row for {row_name}",
-                date.strftime("%Y-%m-%d")
-            )
-        })?;
-    Ok((
-        row.entry_time.clone(),
-        row.exit_time.clone(),
-        row.project_id.clone(),
-    ))
+        .filter(|row| extract_request_row_name(&row.row_name) == row_name);
+    let row = matches
+        .next()
+        .context("saved calendar row missing")?
+        .clone();
+    if matches.next().is_some() || row.symbol_code.is_none() {
+        bail!("saved calendar row is ambiguous or lacks a type");
+    }
+    let (reports, verified) = pair_calendar_reports(html, date, rows)?;
+    if !verified {
+        bail!("could not verify the saved calendar grid");
+    }
+    let report = reports
+        .into_iter()
+        .find(|report| report.row_name == row.row_name)
+        .context("missing server record for saved calendar row")?;
+    Ok((row, report))
+}
+
+fn verify_saved_calendar_row(
+    html: &str,
+    employee_id: &str,
+    short_employee_id: u32,
+    row_name: &str,
+    object_id: &str,
+    submit: &AttendanceSubmit,
+    project_id: Option<&str>,
+) -> Result<Option<String>> {
+    let (row, report) = parse_saved_grid_values(html, employee_id, submit.date, row_name)?;
+    if report.employee_id != short_employee_id
+        || report.object_id.trim().is_empty()
+        || report.object_id == EMPTY_OBJECT_ID
+        || (object_id != EMPTY_OBJECT_ID && report.object_id != object_id)
+    {
+        bail!(
+            "Hilan did not confirm the saved calendar record for {}",
+            submit.date
+        );
+    }
+    if submit
+        .effective_type_code()
+        .is_some_and(|code| row.symbol_code.as_deref() != Some(code))
+    {
+        bail!(
+            "Hilan did not confirm the requested attendance type for {}",
+            submit.date
+        );
+    }
+    if project_id.is_some_and(|id| row.project_id.as_deref() != Some(id)) {
+        bail!(
+            "Hilan did not confirm the requested project for {}",
+            submit.date
+        );
+    }
+    let time_matches = |requested: Option<&str>, clear: bool, saved: Option<&str>| {
+        if let Some(requested) = requested {
+            normalized_time(Some(requested))
+                .is_some_and(|time| normalized_time(saved).as_ref() == Some(&time))
+        } else {
+            !clear || saved == Some("")
+        }
+    };
+    if !time_matches(
+        submit.entry_time.as_deref(),
+        submit.clear_entry,
+        row.entry_time.as_deref(),
+    ) || !time_matches(
+        submit.exit_time.as_deref(),
+        submit.clear_exit,
+        row.exit_time.as_deref(),
+    ) {
+        bail!(
+            "Hilan did not confirm the requested times for {}",
+            submit.date
+        );
+    }
+    Ok(row.project_id)
 }
 
 fn normalized_time(value: Option<&str>) -> Option<String> {
@@ -297,6 +360,14 @@ pub struct AttendanceSubmit {
     pub clear_exit: bool,
     pub clear_comment: bool,
     pub default_work_day: bool,
+}
+
+impl AttendanceSubmit {
+    fn effective_type_code(&self) -> Option<&str> {
+        self.attendance_type_code
+            .as_deref()
+            .or(self.default_work_day.then_some("0"))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2104,8 +2175,7 @@ async fn replay_submit_with_fields(
     let short_employee_id = bootstrap.employee_id;
 
     let prefix = day_field_prefix(&employee_id, submit.date);
-    let row_field =
-        |fragment: &str| format!("{prefix}$cellOf_{fragment}_{row_name}${fragment}_{row_name}");
+    let row_field = |field: &str| calendar_row_field(&prefix, field, row_name);
     let entry_key = row_field(FIELD_MANUAL_ENTRY);
     let exit_key = row_field(FIELD_MANUAL_EXIT);
     let comment_key = row_field(FIELD_COMMENT);
@@ -2146,10 +2216,8 @@ async fn replay_submit_with_fields(
         overrides.push((exit_key.clone(), String::new()));
     }
 
-    if let Some(type_code) = &submit.attendance_type_code {
-        overrides.push((type_key.clone(), type_code.clone()));
-    } else if submit.default_work_day {
-        overrides.push((type_key.clone(), "0".to_string()));
+    if let Some(type_code) = submit.effective_type_code() {
+        overrides.push((type_key.clone(), type_code.to_string()));
     }
 
     if let Some(comment) = &submit.comment {
@@ -2279,32 +2347,15 @@ async fn replay_submit_with_fields(
         if page == SubmitPage::Calendar {
             let verify = async {
                 let (readback, _) = load_calendar_submit_form(client, url, submit.date).await?;
-                let (entry_time, exit_time, project_id) =
-                    parse_saved_grid_values(&readback, &employee_id, submit.date, row_name)?;
-                let expected_project_id = resolved_project.map(|project| project.id.as_str());
-                let entry_matches = if submit.clear_entry {
-                    entry_time.is_none()
-                } else {
-                    submit.entry_time.as_ref().is_none_or(|entry| {
-                        normalized_time(Some(entry)) == normalized_time(entry_time.as_deref())
-                    })
-                };
-                let exit_matches = if submit.clear_exit {
-                    exit_time.is_none()
-                } else {
-                    submit.exit_time.as_ref().is_none_or(|exit| {
-                        normalized_time(Some(exit)) == normalized_time(exit_time.as_deref())
-                    })
-                };
-                let project_matches = expected_project_id
-                    .is_none_or(|project| project_id.as_deref() == Some(project));
-                if !entry_matches || !exit_matches || !project_matches {
-                    bail!(
-                        "Hilan did not confirm the requested entry, exit and project values for {}",
-                        submit.date.strftime("%Y-%m-%d")
-                    );
-                }
-                Ok(project_id)
+                verify_saved_calendar_row(
+                    &readback,
+                    &employee_id,
+                    short_employee_id,
+                    row_name,
+                    object_id,
+                    submit,
+                    resolved_project_id.as_deref(),
+                )
             }
             .await;
             match verify {
@@ -2431,6 +2482,14 @@ fn parse_calendar_existing_reports_checked(
     date: Date,
 ) -> Result<(Vec<CalendarExistingReport>, bool)> {
     let dom_rows = parse_calendar_report_rows_from_dom(html, employee_id, date)?;
+    pair_calendar_reports(html, date, dom_rows)
+}
+
+fn pair_calendar_reports(
+    html: &str,
+    date: Date,
+    dom_rows: Vec<ParsedCalendarReportRow>,
+) -> Result<(Vec<CalendarExistingReport>, bool)> {
     if dom_rows.is_empty() {
         let verified = parse_row_data_entries(html, date)
             .map(|rows| rows.iter().all(|r| r.id == EMPTY_OBJECT_ID))
@@ -2582,22 +2641,36 @@ fn parse_calendar_report_rows_from_dom(
         let symbol_name = selected
             .as_ref()
             .map(|option| option.text().collect::<String>().trim().to_string());
-        let input_value = |suffix: &str| {
-            row.select(&INPUT_SEL)
-                .find(|input| {
-                    input
-                        .value()
-                        .attr("name")
-                        .is_some_and(|name| name.contains(suffix))
-                })
-                .and_then(|input| input.value().attr("value"))
-                .filter(|value| !value.trim().is_empty())
-                .map(ToString::to_string)
+        // Only the read-back uses these values. A missing control is not
+        // proof that Hilan cleared it. The display text is not a project ID.
+        let prefix = day_field_prefix(employee_id, date);
+        let row_name = format!("row_{suffix}");
+        let unique_input = |name: String| {
+            let mut controls = row
+                .select(&INPUT_SEL)
+                .filter(|input| input.value().attr("name") == Some(&name));
+            let input = controls.next()?;
+            controls.next().is_none().then_some(input)
         };
-        let entry_time = input_value(FIELD_MANUAL_ENTRY);
-        let exit_time = input_value(FIELD_MANUAL_EXIT);
-        let project_id = input_value(FIELD_PROJECT)
-            .and_then(|value| value.split('|').next().map(ToString::to_string));
+        let time_value = |field: &str| {
+            let input = unique_input(calendar_row_field(&prefix, field, &row_name))?;
+            let cell = input.parent().and_then(ElementRef::wrap);
+            input
+                .value()
+                .attr("value")
+                .or_else(|| cell?.value().attr("ov"))
+                .map(|value| value.trim().to_owned())
+        };
+        let entry_time = time_value(FIELD_MANUAL_ENTRY);
+        let exit_time = time_value(FIELD_MANUAL_EXIT);
+        let project_id = unique_input(format!(
+            "{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00$value"
+        ))
+        .filter(|input| input.value().attr("type") == Some("hidden"))
+        .and_then(|input| input.value().attr("value"))
+        .and_then(|value| value.split('|').next())
+        .filter(|id| !id.trim().is_empty())
+        .map(ToString::to_string);
         let is_absence = selected.as_ref().and_then(|option| {
             option
                 .value()
@@ -2815,6 +2888,10 @@ fn selected_row_date(html: &str) -> Option<Date> {
         parts[2].parse().ok()?,
     );
     Date::new(y, m, d).ok()
+}
+
+fn calendar_row_field(prefix: &str, field: &str, row_name: &str) -> String {
+    format!("{prefix}$cellOf_{field}_{row_name}${field}_{row_name}")
 }
 
 fn day_field_prefix(employee_id: &str, date: Date) -> String {
@@ -3357,6 +3434,48 @@ mod tests {
     }
 
     #[test]
+    fn saved_calendar_record_requires_the_requested_type_object_and_confirmed_clears() {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let row = include_str!("../tests/fixtures/calendar/calendar-row0.html");
+        let html = format!(
+            r#"<table>{row}</table>
+            <script>var grid = {{"RowData":"[{{\"ID\":\"work-day\",\"IsRange\":false,\"EmployeeId\":27,\"ReportDate\":\"/Date(1775768400000)/\",\"IsReportDeleted\":false,\"Symbol\":{{\"First\":\"0\"}}}}]","RowDate":"2026-4-10"}};</script>"#
+        );
+        let mut submit = AttendanceSubmit {
+            date,
+            attendance_type_code: Some("120".to_owned()),
+            entry_time: None,
+            exit_time: None,
+            comment: None,
+            project: None,
+            project_exact_id: false,
+            clear_entry: true,
+            clear_exit: true,
+            clear_comment: false,
+            default_work_day: false,
+        };
+        let verify = |html: &str, id: &str, submit: &AttendanceSubmit| {
+            verify_saved_calendar_row(html, "999999", 27, "row_0_0", id, submit, None)
+        };
+        assert!(
+            verify(&html, "work-day", &submit).is_err(),
+            "a saved work day cannot confirm type 120"
+        );
+        submit.attendance_type_code = None;
+        submit.default_work_day = true;
+        verify(&html, "work-day", &submit).expect("explicit type 0 and two blank time controls");
+        assert!(
+            verify(&html, "other-record", &submit).is_err(),
+            "a reused slot cannot confirm an update"
+        );
+        let missing_exit = html.replace("ManualExit", "OtherControl");
+        assert!(
+            verify(&missing_exit, "work-day", &submit).is_err(),
+            "a missing exit control cannot confirm a clear"
+        );
+    }
+
+    #[test]
     fn parse_calendar_existing_reports_checked_pairs_blank_rows_and_enforces_selection_and_scope() {
         let date = Date::new(2026, 4, 10).unwrap();
         let row_data = serde_json::json!([
@@ -3392,9 +3511,10 @@ mod tests {
                 </tr>
                 <tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_1">
                     <td><select><option value=""></option><option selected="selected" value="481" isabsencesymbol="true">vacation</option></select></td>
-                    <td><input name="$cellOf_ManualEntry_EmployeeReports_row_0_1$ManualEntry_EmployeeReports_row_0_1" value="09:00" /></td>
-                    <td><input name="$cellOf_ManualExit_EmployeeReports_row_0_1$ManualExit_EmployeeReports_row_0_1" value="18:00" /></td>
-                    <td><input name="$cellOf_Project.ProjectForView_EmployeeReports_row_0_1$ctl00$value" value="481|481:RoadWork" /></td>
+                    <td><input name="ctl00$mp$RG_Days_460627_2026_04$cellOf_ManualEntry_EmployeeReports_row_0_1$ManualEntry_EmployeeReports_row_0_1" value="09:00" /></td>
+                    <td><input name="ctl00$mp$RG_Days_460627_2026_04$cellOf_ManualExit_EmployeeReports_row_0_1$ManualExit_EmployeeReports_row_0_1" value="18:00" /></td>
+                    <td><input name="ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_1$ctl00" value="481 - RoadWork" />
+                        <input type="hidden" name="ctl00$mp$RG_Days_460627_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_1$ctl00$value" value="481|481:RoadWork" /></td>
                 </tr>
             </table>{script}"#
         );
@@ -3405,24 +3525,25 @@ mod tests {
         assert_eq!(reports[0].object_id, "obj-blank");
         assert_eq!(reports[1].object_id, "obj-481");
         assert!(reports[1].is_absence);
-        let (entry, exit, project) =
-            parse_saved_grid_values(&html, "460627", date, "row_0_1").unwrap();
-        assert_eq!(entry.as_deref(), Some("09:00"));
-        assert_eq!(exit.as_deref(), Some("18:00"));
-        assert_eq!(project.as_deref(), Some("481"));
+        let (saved, _) = parse_saved_grid_values(&html, "460627", date, "row_0_1").unwrap();
+        assert_eq!(saved.entry_time.as_deref(), Some("09:00"));
+        assert_eq!(saved.exit_time.as_deref(), Some("18:00"));
+        assert_eq!(
+            saved.project_id.as_deref(),
+            Some("481"),
+            "read the hidden ID, not the visible project name"
+        );
         assert_eq!(normalized_time(Some("9:00:00")).as_deref(), Some("09:00"));
 
         // 2. Guessed symbol (no <option selected>) must NOT mark verified=true
-        let unguessed_html = format!(
-            r#"<table>
-                <tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_0">
-                    <td><select><option value="481" isabsencesymbol="true">vacation</option></select></td>
-                </tr>
-            </table>{script}"#
-        );
+        let unguessed_html = html.replace(r#"selected="selected" value="481""#, r#"value="481""#);
         let (_, verified_no_selected) =
             parse_calendar_existing_reports_checked(&unguessed_html, "460627", date).unwrap();
         assert!(!verified_no_selected);
+        assert!(
+            parse_saved_grid_values(&unguessed_html, "460627", date, "row_0_1").is_err(),
+            "a guessed symbol cannot confirm a save"
+        );
 
         // 3. Row belonging to a different employee must NOT mark verified=true
         let wrong_emp_html = html.replace("RG_Days_460627_2026_04", "RG_Days_999999_2026_04");

@@ -2594,22 +2594,26 @@ mod tests {
         employee_short_id: u32,
         project_id: Option<&str>,
     ) -> String {
-        let mut html = calendar_selection_html(employee_id, date, false, employee_short_id);
-        html = html.replace(
-            "type=\"text\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualEntry_EmployeeReports_row_0_0_ManualEntry_EmployeeReports_row_0_0\"",
-            "type=\"text\" value=\"09:00\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualEntry_EmployeeReports_row_0_0_ManualEntry_EmployeeReports_row_0_0\"",
-        );
-        html = html.replace(
-            "type=\"text\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualExit_EmployeeReports_row_0_0_ManualExit_EmployeeReports_row_0_0\"",
-            "type=\"text\" value=\"18:00\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualExit_EmployeeReports_row_0_0_ManualExit_EmployeeReports_row_0_0\"",
-        );
-        if let Some(project_id) = project_id {
-            html = html.replace(
-                "</select></td>",
-                &format!("</select></td><td><input name=\"$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value\" value=\"{project_id}|{project_id}:alpha\" /></td>"),
+        // All callers save type 120. Both the selected option and RowData
+        // must describe the saved row rather than the pre-save work day.
+        let mut report = work_day_row_data("existing-work-day", employee_short_id);
+        report["Symbol"] = serde_json::json!({"First":"120","Second":"work from home"});
+        let mut row = calendar_row0(employee_id)
+            .replace(r#"ov="0" dropdownformat"#, r#"ov="120" dropdownformat"#);
+        for (field, time) in [("ManualEntry", "09:00"), ("ManualExit", "18:00")] {
+            let id = format!("ctl00_mp_RG_Days_{employee_id}_2026_04_cellOf_{field}_EmployeeReports_row_0_0_{field}_EmployeeReports_row_0_0");
+            row = row.replace(
+                &format!(r#"id="{id}""#),
+                &format!(r#"id="{id}" value="{time}""#),
             );
         }
-        html
+        if let Some(project_id) = project_id {
+            let name = format!("ctl00$mp$RG_Days_{employee_id}_2026_04$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00");
+            row = row.replace("</select></td>", &format!(r#"</select></td><td>
+                <input name="{name}" value="{project_id} - alpha" />
+                <input type="hidden" name="{name}$value" value="{project_id}|{project_id}:alpha" /></td>"#));
+        }
+        format!("<table>{row}</table>{}", row_data_script(date, &[report]))
     }
 
     fn change_to_work_from_home(date: Date) -> AttendanceChange {
@@ -3468,7 +3472,8 @@ mod tests {
             async_delta_response(&[(
                 "updatePanel",
                 "calendarGrid",
-                &saved_calendar_html(employee_id, date, employee_short_id, None),
+                &saved_calendar_html(employee_id, date, employee_short_id, None)
+                    .replace("existing-work-day", existing_object_id),
             )]),
         ]);
 
