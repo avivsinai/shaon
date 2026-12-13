@@ -147,7 +147,7 @@ Key form fields (full set scraped dynamically at runtime — do not hardcode):
 
 ### Empty attendance slots
 
-Hilanet can render a work type through the symbol cell's `ov` attribute on a new `row_0_0` while returning an all-zero object ID and `Symbol: null` in `RowData`. Identical copies of this placeholder can appear twice. A single in-scope slot with blank entry and exit controls and no saved project ID can then be treated as empty. The default does not confirm a save. Project reporting still requires the picker on the target row.
+Hilanet can render a work type through the symbol cell's `ov` attribute on a new `row_0_0` while returning an all-zero object ID and `Symbol: null` in `RowData`. Identical copies of this placeholder can appear twice. A single in-scope slot with blank entry and exit controls can then be treated as empty if the hidden project field is absent or appears once with a blank value. Duplicate or malformed project controls cannot establish an empty slot. The default does not confirm a save. Project reporting still requires the picker on the target row.
 
 ### Edit-Lock Signal
 

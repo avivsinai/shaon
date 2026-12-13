@@ -241,6 +241,7 @@ struct ParsedCalendarReportRow {
     entry_time: Option<String>,
     exit_time: Option<String>,
     project_id: Option<String>,
+    project_is_empty: bool,
     symbol_code: Option<String>,
     symbol_name: Option<String>,
     is_absence: bool,
@@ -2687,7 +2688,7 @@ fn pair_calendar_reports(
             && !dom.is_absence
             && dom.entry_time.as_deref() == Some("")
             && dom.exit_time.as_deref() == Some("")
-            && dom.project_id.is_none()
+            && dom.project_is_empty
         {
             return Ok((Vec::new(), true));
         }
@@ -2836,8 +2837,7 @@ fn parse_calendar_report_rows_from_dom(
         let symbol_name = selected
             .as_ref()
             .map(|option| option.text().collect::<String>().trim().to_string());
-        // Only the read-back uses these values. A missing control is not
-        // proof that Hilan cleared it. The display text is not a project ID.
+        // A missing time control is not proof that Hilan cleared it.
         let prefix = day_field_prefix(employee_id, date);
         let row_name = format!("row_{suffix}");
         let unique_input = |name: String| {
@@ -2858,14 +2858,27 @@ fn parse_calendar_report_rows_from_dom(
         };
         let entry_time = time_value(FIELD_MANUAL_ENTRY);
         let exit_time = time_value(FIELD_MANUAL_EXIT);
-        let project_id = unique_input(format!(
-            "{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00$value"
-        ))
-        .filter(|input| input.value().attr("type") == Some("hidden"))
-        .and_then(|input| input.value().attr("value"))
-        .and_then(|value| value.split('|').next())
-        .filter(|id| !id.trim().is_empty())
-        .map(ToString::to_string);
+        // Hilanet creates the hidden project field on demand. Only absence
+        // or a single blank hidden input proves the slot has no project.
+        let project_name = format!("{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00$value");
+        let mut controls = row
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|element| element.value().attr("name") == Some(&project_name));
+        let project_value = match (controls.next(), controls.next()) {
+            (None, None) => Some(""),
+            (Some(input), None)
+                if input.value().name() == "input"
+                    && input.value().attr("type") == Some("hidden") =>
+            {
+                input.value().attr("value")
+            }
+            _ => None,
+        };
+        let project_id = project_value
+            .and_then(|value| value.split('|').next())
+            .filter(|id| !id.trim().is_empty())
+            .map(ToString::to_string);
         let is_absence = selected.as_ref().and_then(|option| {
             option
                 .value()
@@ -2878,6 +2891,7 @@ fn parse_calendar_report_rows_from_dom(
             entry_time,
             exit_time,
             project_id,
+            project_is_empty: project_value.is_some_and(|value| value.trim().is_empty()),
             symbol_code,
             symbol_name,
             is_absence,
@@ -3891,6 +3905,24 @@ mod tests {
         assert!(verified);
         assert!(reports.is_empty());
         assert!(parse_saved_grid_values(&html, "460627", date, "row_0_0").is_err());
+
+        let name = format!("{prefix}$cellOf_{FIELD_PROJECT}_row_0_0$ctl00$value");
+        let with_project =
+            |controls: &str| html.replace("</tr>", &format!("<td>{controls}</td></tr>"));
+        let blank = format!(r#"<input type="hidden" name="{name}" value="">"#);
+        let saved = format!(r#"<input type="hidden" name="{name}" value="1001|alpha">"#);
+        assert!(parse(&with_project(&blank)).1);
+        for controls in [
+            format!("{blank}{saved}"),
+            format!("{blank}{blank}"),
+            saved,
+            format!(r#"<input type="text" name="{name}" value="">"#),
+            format!(r#"<input type="hidden" name="{name}">"#),
+            format!(r#"<input type="hidden" name="{name}" value="|alpha">"#),
+            format!(r#"<textarea name="{name}"></textarea>"#),
+        ] {
+            assert!(!parse(&with_project(&controls)).1, "{controls}");
+        }
 
         for invalid in [
             html.replace(EMPTY_OBJECT_ID, "existing"),
