@@ -4,6 +4,7 @@
   <img src="assets/logo.jpg" alt="Shaon — a clanker punching a time clock" width="200">
 </p>
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/avivsinai/shaon/badge)](https://scorecard.dev/viewer/?uri=github.com/avivsinai/shaon)
 [![CI](https://github.com/avivsinai/shaon/actions/workflows/ci.yml/badge.svg)](https://github.com/avivsinai/shaon/actions/workflows/ci.yml)
 [![Gitleaks](https://github.com/avivsinai/shaon/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/avivsinai/shaon/actions/workflows/gitleaks.yml)
 [![Release](https://img.shields.io/github/v/release/avivsinai/shaon?display_name=tag)](https://github.com/avivsinai/shaon/releases)
