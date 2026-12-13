@@ -14,7 +14,7 @@ Inspect `shaon --help` or the relevant subcommand help for exact flags.
 
 - Month status, missing days, and errors: start with `shaon attendance overview`.
 - Daily or monthly attendance details: use `shaon attendance` read commands.
-- Corrections: preview the relevant `attendance report` or `attendance resolve` command first.
+- Corrections: preview the relevant `attendance report` or `attendance resolve` command first (pass `--project <code-or-name>` or MCP `project` when the tenant requires a project on attendance rows; use the exact project ID if names are duplicated or autocomplete is capped).
 - Payslips, the annual Form 106 tax statement, and salary: use `shaon payroll` commands.
 - Authentication or account setup: use `shaon auth` commands. If a command or MCP tool returns `two_factor_required`, instruct the user to run `shaon auth` in an interactive terminal to enter their SMS or Authenticator code (pass `--save-browser` or confirm the prompt to opt in to remembering the device).
 

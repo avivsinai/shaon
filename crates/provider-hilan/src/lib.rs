@@ -93,6 +93,8 @@ impl From<attendance::AttendanceSubmit> for AttendanceChange {
             entry_time: value.entry_time,
             exit_time: value.exit_time,
             comment: value.comment,
+            project: value.project,
+            project_exact_id: value.project_exact_id,
             clear_entry: value.clear_entry,
             clear_exit: value.clear_exit,
             clear_comment: value.clear_comment,
@@ -183,6 +185,8 @@ impl From<attendance::SubmitPreview> for WritePreview {
                 "button_value": value.button_value,
                 "employee_id": value.employee_id,
                 "payload_display": value.payload_display,
+                "project": value.resolved_project,
+                "project_id": value.resolved_project_id,
             })),
         }
     }

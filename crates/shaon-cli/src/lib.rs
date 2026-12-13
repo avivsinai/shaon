@@ -343,6 +343,10 @@ struct AttendanceReportTodayArgs {
     #[arg(long = "type")]
     attendance_type: Option<String>,
 
+    /// Project code or name for `--in` (for tenants with project reporting)
+    #[arg(long)]
+    project: Option<String>,
+
     #[command(flatten)]
     write_mode: WriteMode,
 }
@@ -359,6 +363,10 @@ struct AttendanceReportDayArgs {
     /// Fixed hours (e.g. "09:00-18:00")
     #[arg(long)]
     hours: Option<String>,
+
+    /// Project code or name (for tenants with project reporting)
+    #[arg(long)]
+    project: Option<String>,
 
     #[command(flatten)]
     write_mode: WriteMode,
@@ -382,6 +390,10 @@ struct AttendanceReportRangeArgs {
     #[arg(long)]
     hours: Option<String>,
 
+    /// Project code or name (for tenants with project reporting)
+    #[arg(long)]
+    project: Option<String>,
+
     /// Include Friday and Saturday (Israeli weekend) instead of skipping them
     #[arg(long)]
     include_weekends: bool,
@@ -403,6 +415,10 @@ struct AttendanceResolveArgs {
     #[arg(long)]
     hours: Option<String>,
 
+    /// Project code or name (for tenants with project reporting)
+    #[arg(long)]
+    project: Option<String>,
+
     #[command(flatten)]
     write_mode: WriteMode,
 }
@@ -420,6 +436,10 @@ struct AutoFillArgs {
     /// Hours range (e.g., "09:00-18:00")
     #[arg(long)]
     hours: Option<String>,
+
+    /// Project code or name (for tenants with project reporting)
+    #[arg(long)]
+    project: Option<String>,
 
     /// Include weekends (Fri/Sat) -- skipped by default
     #[arg(long)]
@@ -1120,6 +1140,7 @@ async fn run_attendance_command(
                         .map(|resolved| resolved.display)
                         .unwrap_or_default(),
                     hours: hours_range,
+                    project: args.project.clone(),
                     include_weekends: args.include_weekends,
                     mode: args.write_mode.provider_mode(),
                     max_days: args.max_days,
@@ -1152,6 +1173,7 @@ async fn run_attendance_command(
                 &target,
                 type_code,
                 hours_range,
+                args.project.clone(),
                 args.write_mode.provider_mode(),
             )
             .await
@@ -1201,6 +1223,9 @@ async fn run_attendance_report_command(
             if args.out && args.attendance_type.is_some() {
                 bail!("--type is only supported with `shaon attendance report today --in`");
             }
+            if args.out && args.project.is_some() {
+                bail!("--project is only supported with `shaon attendance report today --in`");
+            }
 
             let execute = args.write_mode.should_execute();
             if args.r#in {
@@ -1219,6 +1244,8 @@ async fn run_attendance_report_command(
                     entry_time: Some(current_local_time_hhmm()),
                     exit_time: None,
                     comment: None,
+                    project: args.project.clone(),
+                    project_exact_id: false,
                     clear_entry: false,
                     clear_exit: false,
                     clear_comment: false,
@@ -1237,6 +1264,8 @@ async fn run_attendance_report_command(
                     entry_time: None,
                     exit_time: Some(current_local_time_hhmm()),
                     comment: None,
+                    project: None,
+                    project_exact_id: false,
                     clear_entry: false,
                     clear_exit: false,
                     clear_comment: false,
@@ -1259,7 +1288,7 @@ async fn run_attendance_report_command(
                     .await
                     .map_err(provider_error)?
                     .map(|resolved| resolved.code);
-            let change = build_day_change(date, type_code, hours_range)?;
+            let change = build_day_change(date, type_code, hours_range, args.project.clone())?;
             let preview = provider
                 .submit_day(&change, args.write_mode.provider_mode())
                 .await
@@ -1290,6 +1319,7 @@ async fn run_attendance_report_command(
                 use_cases::FillRangeOptions {
                     attendance_type_code: type_code,
                     hours: hours_range,
+                    project: args.project.clone(),
                     include_weekends: args.include_weekends,
                     mode: args.write_mode.provider_mode(),
                 },
@@ -1483,6 +1513,7 @@ fn build_day_change(
     date: Date,
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
+    project: Option<String>,
 ) -> Result<hr_core::AttendanceChange> {
     let (entry_time, exit_time) = match hours {
         Some((entry, exit)) => (Some(entry), Some(exit)),
@@ -1501,6 +1532,8 @@ fn build_day_change(
         entry_time,
         exit_time,
         comment: None,
+        project,
+        project_exact_id: false,
         clear_entry: false,
         clear_exit: false,
         clear_comment: false,
@@ -2229,6 +2262,8 @@ mod tests {
             "2026-04-10",
             "--hours",
             "09:00-18:00",
+            "--project",
+            "1001",
         ])
         .expect("parse command");
 
@@ -2237,11 +2272,17 @@ mod tests {
                 command:
                     AttendanceCommand::Report {
                         command:
-                            AttendanceReportCommand::Day(AttendanceReportDayArgs { day, hours, .. }),
+                            AttendanceReportCommand::Day(AttendanceReportDayArgs {
+                                day,
+                                hours,
+                                project,
+                                ..
+                            }),
                     },
             } => {
                 assert_eq!(day, "2026-04-10");
                 assert_eq!(hours.as_deref(), Some("09:00-18:00"));
+                assert_eq!(project.as_deref(), Some("1001"));
             }
             other => panic!("unexpected command shape: {other:?}"),
         }

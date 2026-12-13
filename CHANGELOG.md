@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Optional `--project <code-or-name>` flag on attendance write commands (`attendance report today --in`, `day`, `range`, `auto-fill`, `resolve`) and matching `project` parameter on MCP attendance write tools, resolving projects via `HUtilService.asmx/GetProjects` for Hilanet tenants with project reporting.
+
 ## [0.13.0] - 2026-12-13
 ### Added
 - Interactive 2-step verification (SMS / Authenticator OTP with hidden input, bounded SMS resend with cooldown) and explicit opt-in trusted-browser (`saveBrowser`) cookie persistence in `shaon auth` (`--save-browser` or interactive confirmation), plus structured `two_factor_required` errors for non-interactive CLI `--json` and MCP callers.
-
 
 ## [0.12.3] - 2026-12-12
 ### Changed
