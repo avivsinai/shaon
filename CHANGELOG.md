@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.7] - 2026-12-13
 ### Security
 - Update `quinn-udp` to 0.5.16 to address a receive-loop denial-of-service advisory.
+
 
 ## [0.14.6] - 2026-12-13
 ### Fixed
