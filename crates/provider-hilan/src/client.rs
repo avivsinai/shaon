@@ -2185,6 +2185,39 @@ mod tests {
         assert_eq!(calendar.days[1].exit_time.as_deref(), Some("17:45"));
     }
 
+    #[tokio::test]
+    async fn status_degrades_when_exit_lookup_returns_html() {
+        let month_html = r#"<html><form id="aspnetForm">
+            <input type="hidden" name="ctl00$mp$currentMonth" value="01/12/2026" />
+            <input type="hidden" name="ctl00$mp$hCurrentItemId" value="460627" />
+            </form><table><tr><td class="cDIES CSD" Days="9831" aria-label="1" title="9:00">
+            <table><tr><td class="dTS">1</td></tr><tr><td class="calendarMessageCell"><div class="cDM">9:00</div></td></tr></table>
+            </td></tr></table></html>"#;
+        let (base_url, server, _) = spawn_test_server(vec![
+            http_response(month_html, "text/html; charset=utf-8"),
+            http_response("<html>session expired</html>", "text/html; charset=utf-8"),
+        ]);
+        let mut client = build_test_client_with_config(
+            base_url,
+            false,
+            Config {
+                subdomain: "no-local-tests".to_string(),
+                username: "12345".to_string(),
+                password: None,
+                payslip_folder: None,
+                payslip_format: None,
+            },
+        );
+        let calendar =
+            crate::attendance::read_status_calendar(&mut client, jiff::civil::date(2026, 12, 1))
+                .await
+                .expect("status must succeed when optional exit lookup fails");
+        server.join().unwrap();
+        assert_eq!(calendar.days.len(), 1);
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[0].exit_time, None);
+    }
+
     #[test]
     fn payslip_path_keeps_default_and_custom_date_formats() {
         let mut client = HilanClient::new(Config {
