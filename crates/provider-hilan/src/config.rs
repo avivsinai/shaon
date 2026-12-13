@@ -462,9 +462,10 @@ mod tests {
     fn delete_stored_credentials_removes_entry_and_ignores_missing() {
         let _env_guard = test_env_lock().lock().unwrap();
         let config = unique_config("logout");
-        let test_credential = config.username.clone();
+        let test_credential = format!("test-credential-{}", config.subdomain);
         config
-            .store_credentials(&test_credential, &[0x33; LOCAL_MASTER_KEY_LEN])
+            .prepare_stored_credentials(test_credential)
+            .commit()
             .unwrap();
 
         assert!(config.delete_stored_credentials().unwrap());

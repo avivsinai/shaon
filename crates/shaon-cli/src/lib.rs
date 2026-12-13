@@ -767,15 +767,9 @@ fn run_logout(config: Config, json: bool) -> Result<()> {
     if json {
         print_json(&serde_json::json!({"status": "ok", "deleted": deleted}))?;
     } else if deleted {
-        println!(
-            "Deleted stored credentials for {}/{}.",
-            config.subdomain, config.username
-        );
+        println!("Deleted stored credentials for the configured account.");
     } else {
-        println!(
-            "No stored credentials found for {}/{}.",
-            config.subdomain, config.username
-        );
+        println!("No stored credentials found for the configured account.");
     }
     Ok(())
 }
