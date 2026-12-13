@@ -816,8 +816,8 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
         .await
     {
         Ok(response) => response,
-        Err(error) => {
-            tracing::warn!(%error, "optional attendance exit lookup failed");
+        Err(_) => {
+            tracing::warn!("optional attendance exit lookup failed; exit times left empty");
             return Ok(calendar);
         }
     };
