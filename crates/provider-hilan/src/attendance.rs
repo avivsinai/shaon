@@ -154,7 +154,11 @@ fn parse_saved_grid_values(
                 date.strftime("%Y-%m-%d")
             )
         })?;
-    Ok((row.entry_time.clone(), row.exit_time.clone(), row.project_id.clone()))
+    Ok((
+        row.entry_time.clone(),
+        row.exit_time.clone(),
+        row.project_id.clone(),
+    ))
 }
 
 fn normalized_time(value: Option<&str>) -> Option<String> {

@@ -3261,7 +3261,10 @@ mod tests {
                 "calendarGrid",
                 &calendar_selection_delta_fragment(employee_id, date, short_id),
             )]),
-            http_response(&bootstrap_response(employee_id, short_id), "application/json"),
+            http_response(
+                &bootstrap_response(employee_id, short_id),
+                "application/json",
+            ),
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
             http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
             async_delta_response(&[("updatePanel", "calendarGrid", &saved)]),

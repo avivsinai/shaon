@@ -589,7 +589,9 @@ pub async fn auto_fill<P: AttendanceProvider>(
                             err.message = format!(
                                 "{} Stopped before {} after {}.",
                                 err.message,
-                                stopped_before_date.as_deref().unwrap_or("the remaining days"),
+                                stopped_before_date
+                                    .as_deref()
+                                    .unwrap_or("the remaining days"),
                                 progress_parts.join(" and "),
                             );
                         }
