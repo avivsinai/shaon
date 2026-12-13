@@ -5275,4 +5275,67 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_day_without_project_stops_when_delete_response_grid_is_unverified() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("submit-day-legacy-unverified-delete-grid");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+
+        let initial_grid = calendar_selection_html(employee_id, date, true, employee_short_id);
+        // Grid-shaped delete response with corrupted/missing RowData -> parses as
+        // empty & unverified; must NOT be counted as confirmed delete or followed by save.
+        let unparseable_grid = format!(
+            "<table><tr id=\"ctl00_mp_RG_Days_{employee_id}_2026_04_EmployeeReports_row_0_0\"><td>broken</td></tr></table>"
+        );
+
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &initial_grid)]),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unparseable_grid)]),
+        ]);
+
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: None,
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err(
+                "unverified delete grid must fail with outcome unknown even without --project",
+            );
+
+        assert_eq!(err.code, "attendance_submit_outcome_unknown");
+        assert!(
+            err.message.contains("0 confirmed deletes"),
+            "unverified delete must not be counted as committed: {}",
+            err.message
+        );
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), 3, "no follow-up save may be sent");
+
+        drop(requests);
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

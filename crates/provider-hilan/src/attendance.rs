@@ -1878,7 +1878,7 @@ pub(crate) async fn delete_conflicting_absence_reports(
             reloaded
         } else {
             if execute
-                && ((project_submit.is_some() && !refreshed_context.reports_verified)
+                && (!refreshed_context.reports_verified
                     || refreshed_context
                         .reports
                         .iter()

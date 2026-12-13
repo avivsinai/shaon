@@ -614,6 +614,7 @@ async fn auto_fill_reports_completed_days_when_stopped_for_two_factor() {
             type_code: Some("0".to_string()),
             type_display: "work day".to_string(),
             hours: Some(("09:00".to_string(), "18:00".to_string())),
+            project: None,
             include_weekends: false,
             mode: WriteMode::Execute,
             max_days: 10,
@@ -744,6 +745,7 @@ async fn auto_fill_preserves_prior_failed_days_when_stopped_for_two_factor() {
             type_code: Some("0".to_string()),
             type_display: "work day".to_string(),
             hours: None,
+            project: None,
             include_weekends: false,
             mode: WriteMode::Execute,
             max_days: 10,
@@ -768,7 +770,6 @@ async fn auto_fill_preserves_prior_failed_days_when_stopped_for_two_factor() {
         .unwrap()
         .contains("outcome unknown"));
 }
-
 
 #[tokio::test]
 async fn auto_fill_dry_run_with_project_validates_and_fails_fast() {
