@@ -182,6 +182,13 @@ impl HilanProvider {
         self.client
     }
 
+    pub async fn status_calendar(&mut self, month: Date) -> Result<MonthCalendar, ProviderError> {
+        attendance::read_status_calendar(&mut self.client, month)
+            .await
+            .map(Into::into)
+            .map_err(|err| Self::provider_error("calendar_read_failed", err))
+    }
+
     fn change_to_submit(change: &AttendanceChange) -> AttendanceSubmit {
         AttendanceSubmit {
             date: change.date,

@@ -2127,6 +2127,64 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Mutex;
 
+    #[tokio::test]
+    async fn status_reads_exit_times_with_one_batched_request() {
+        let month_html = r#"<html><form id="aspnetForm">
+            <input type="hidden" name="ctl00$mp$currentMonth" value="01/12/2026" />
+            <input type="hidden" name="ctl00$mp$hCurrentItemId" value="460627" />
+            </form><table><tr><td class="cDIES CSD" Days="9831" aria-label="1" title="9:00">
+            <table><tr><td class="dTS">1</td></tr><tr><td class="calendarMessageCell"><div class="cDM">9:00</div></td></tr></table>
+            </td><td class="cDIES CSD" Days="9832" aria-label="2" title="9:00">
+            <table><tr><td class="dTS">2</td></tr><tr><td class="calendarMessageCell"><div class="cDM">9:00</div></td></tr></table>
+            </td></tr></table></html>"#;
+        let selected_day = |day: i8, row: i8, exit: &str| {
+            format!(
+                r#"<table><tr id="ctl00_mp_RG_Days_460627_2026_12_row_{row}">
+                <td id="cellOf_ReportDate_row_{row}" ov="{day:02}/12 יום"></td><td><table>
+                <tr id="ctl00_mp_RG_Days_460627_2026_12_EmployeeReports_row_{row}_1">
+                <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualEntry_EmployeeReports_row_{row}_1$ManualEntry_EmployeeReports_row_{row}_1" value="9:00" /></td>
+                <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualExit_EmployeeReports_row_{row}_1$ManualExit_EmployeeReports_row_{row}_1" value="{exit}" /></td>
+                </tr></table></td></tr></table>"#
+            )
+        };
+        let (base_url, server, requests) = spawn_test_server(vec![
+            http_response(month_html, "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "ctl00_mp_upDays",
+                &format!(
+                    "{}{}",
+                    selected_day(1, 1, "18:00"),
+                    selected_day(2, 2, "17:45")
+                ),
+            )]),
+        ]);
+        let mut client = build_test_client_with_config(
+            base_url,
+            false,
+            Config {
+                subdomain: "no-local-tests".to_string(),
+                username: "12345".to_string(),
+                password: None,
+                payslip_folder: None,
+                payslip_format: None,
+            },
+        );
+        let calendar =
+            crate::attendance::read_status_calendar(&mut client, jiff::civil::date(2026, 12, 1))
+                .await
+                .unwrap();
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let body = parse_form_body(&requests[1].body);
+        assert_eq!(body.get("__calendarSelectedDays").unwrap(), ",9831,9832");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[0].exit_time.as_deref(), Some("18:00"));
+        assert_eq!(calendar.days[1].exit_time.as_deref(), Some("17:45"));
+    }
+
     #[test]
     fn payslip_path_keeps_default_and_custom_date_formats() {
         let mut client = HilanClient::new(Config {
@@ -2172,6 +2230,14 @@ mod tests {
         config
             .store_credentials("s3cret", &[0x44; LOCAL_MASTER_KEY_LEN])
             .unwrap();
+        build_test_client_with_config(base_url, session_candidate, config)
+    }
+
+    fn build_test_client_with_config(
+        base_url: String,
+        session_candidate: bool,
+        config: Config,
+    ) -> HilanClient {
         let cookie_store = Arc::new(CookieStoreMutex::new(cookie_store::CookieStore::default()));
         let client = reqwest::Client::builder()
             .cookie_provider(cookie_store.clone())

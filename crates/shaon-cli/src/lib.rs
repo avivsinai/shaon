@@ -1076,7 +1076,7 @@ async fn run_attendance_command(
             let month = parse_month_or_current(args.month.as_deref())?;
             let mut provider = HilanProvider::from_client(client);
             let cal = provider
-                .month_calendar(month)
+                .status_calendar(month)
                 .await
                 .map_err(provider_error)?;
             if json {

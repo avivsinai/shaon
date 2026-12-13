@@ -682,7 +682,7 @@ impl ShaonMcpServer {
             let mut provider = new_provider().await?;
             let month = parse_month(&req.month)?;
             let cal = provider
-                .month_calendar(month)
+                .status_calendar(month)
                 .await
                 .map_err(ToolError::from)?;
 
