@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroize;
 
+#[cfg(debug_assertions)]
+const KEYRING_SERVICE: &str = "shaon-cli-dev";
+#[cfg(not(debug_assertions))]
 const KEYRING_SERVICE: &str = "shaon-cli";
 const KEYRING_SCHEMA_VERSION: u32 = 1;
 pub const LOCAL_MASTER_KEY_LEN: usize = 32;
@@ -209,6 +212,11 @@ impl Config {
         parse_stored_credentials(&raw).map(Some)
     }
 
+    pub fn delete_stored_credentials(&self) -> Result<bool> {
+        let account = keyring_account(&self.subdomain, &self.username);
+        delete_keychain_secret(KEYRING_SERVICE, &account)
+    }
+
     #[allow(dead_code)]
     pub fn payslip_fmt(&self) -> &str {
         self.payslip_format.as_deref().unwrap_or("%Y-%m.pdf")
@@ -296,6 +304,17 @@ fn write_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(
         .with_context(|| format!("store {service} in OS keychain"))
 }
 
+#[cfg(not(test))]
+fn delete_keychain_secret(service: &str, account: &str) -> Result<bool> {
+    let entry = keyring::Entry::new(service, account)
+        .with_context(|| format!("create keyring entry for service {service}"))?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(anyhow::anyhow!("delete {service} from OS keychain: {e}")),
+    }
+}
+
 #[cfg(test)]
 type TestKey = (String, String);
 
@@ -321,6 +340,14 @@ fn write_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(
         secret.to_string(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+fn delete_keychain_secret(service: &str, account: &str) -> Result<bool> {
+    let mut store = test_keyring_store().lock().unwrap();
+    Ok(store
+        .remove(&(service.to_string(), account.to_string()))
+        .is_some())
 }
 
 #[cfg(test)]
@@ -421,6 +448,27 @@ mod tests {
 
     fn clear_test_keyring_store() {
         test_keyring_store().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn build_profile_selects_keychain_service() {
+        #[cfg(debug_assertions)]
+        assert_eq!(KEYRING_SERVICE, "shaon-cli-dev");
+        #[cfg(not(debug_assertions))]
+        assert_eq!(KEYRING_SERVICE, "shaon-cli");
+    }
+
+    #[test]
+    fn delete_stored_credentials_removes_entry_and_ignores_missing() {
+        let _env_guard = test_env_lock().lock().unwrap();
+        let config = unique_config("logout");
+        config
+            .store_credentials("stored-password", &[0x33; LOCAL_MASTER_KEY_LEN])
+            .unwrap();
+
+        assert!(config.delete_stored_credentials().unwrap());
+        assert!(config.load_stored_credentials().unwrap().is_none());
+        assert!(!config.delete_stored_credentials().unwrap());
     }
 
     #[test]

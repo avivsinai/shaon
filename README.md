@@ -154,6 +154,10 @@ Authenticate once:
 shaon auth
 ```
 
+After upgrading from an old build, run `shaon logout` then `shaon auth` once with the installed binary to get a clean Keychain entry.
+
+`shaon logout` deletes the stored keychain credentials for the configured subdomain and username. It succeeds when no entry exists. It does not unset `SHAON_PASSWORD`, `SHAON_MASTER_KEY`, or other environment overrides.
+
 If stored credentials are stale and you want a deterministic refresh prompt:
 
 ```bash
