@@ -6,8 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.14.8] - 2026-12-13
 ### Security
 - Require HTTPS for Hilan requests and redirects. Test-only injected base URLs remain limited to loopback HTTP.
+
 
 ## [0.14.7] - 2026-12-13
 ### Security
