@@ -6,8 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.14.3] - 2026-12-13
 ### Fixed
 - `attendance status --json` and MCP `shaon_status` now show saved exit times for reported workdays using one batched read-only calendar request.
+
 
 ## [0.14.2] - 2026-12-13
 ### Fixed
