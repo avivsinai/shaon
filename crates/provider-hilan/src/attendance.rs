@@ -123,17 +123,49 @@ pub(crate) struct CalendarExistingReport {
     pub report_date_iso_utc: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct AttendanceSubmitOutcomeUnknown(String);
+
+impl std::fmt::Display for AttendanceSubmitOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attendance submit outcome unknown: {}", self.0)
+    }
+}
+
+impl std::error::Error for AttendanceSubmitOutcomeUnknown {}
+
 fn parse_saved_grid_values(
     html: &str,
     employee_id: &str,
     date: Date,
+    row_name: &str,
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let rows = parse_calendar_report_rows_from_dom(html, employee_id, date)?;
-    let _data_rows = parse_row_data_entries(html, date)?;
-    let row = rows.iter().find(|row| row.matches_target_scope && row.symbol_code.is_some()).ok_or_else(|| {
-        anyhow!("calendar save read-back for {} has no saved DOM row", date.strftime("%Y-%m-%d"))
-    })?;
+    let row = rows
+        .iter()
+        .find(|row| {
+            extract_request_row_name(&row.row_name) == row_name
+                && row.matches_target_scope
+                && row.symbol_code.is_some()
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "calendar save read-back for {} has no saved DOM row for {row_name}",
+                date.strftime("%Y-%m-%d")
+            )
+        })?;
     Ok((row.entry_time.clone(), row.exit_time.clone(), row.project_id.clone()))
+}
+
+fn normalized_time(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let mut parts = value.trim().split(':');
+    let hour = parts.next()?.parse::<u8>().ok()?;
+    let minute = parts.next()?.parse::<u8>().ok()?;
+    if hour > 23 || minute > 59 || parts.next().is_some_and(|s| s.parse::<u8>().is_err()) {
+        return None;
+    }
+    Some(format!("{hour:02}:{minute:02}"))
 }
 
 #[derive(Debug, Clone)]
@@ -2241,33 +2273,42 @@ async fn replay_submit_with_fields(
             bail!("Hilan rejected attendance submit: {message}");
         }
         if page == SubmitPage::Calendar {
-            let (readback, _) = load_calendar_submit_form(client, url, submit.date).await?;
-            let (entry_time, exit_time, project_id) =
-                parse_saved_grid_values(&readback, &employee_id, submit.date)?;
-            let expected_project_id = resolved_project.map(|project| project.id.as_str());
-            let entry_matches = submit
-                .entry_time
-                .as_ref()
-                .is_none_or(|entry| entry_time.as_deref() == Some(entry.as_str()));
-            let exit_matches = submit
-                .exit_time
-                .as_ref()
-                .is_none_or(|exit| exit_time.as_deref() == Some(exit.as_str()));
-            let project_matches = expected_project_id
-                .is_none_or(|project| project_id.as_deref() == Some(project));
-            if !entry_matches || !exit_matches || !project_matches {
-                bail!(
-                    "Hilan did not confirm the requested entry, exit and project values for {}",
-                    submit.date.strftime("%Y-%m-%d")
-                );
-            }
-            resolved_project_name = match (resolved_project, &project_id) {
-                (Some(project), Some(project_id)) => {
-                    Some(format!("{} ({})", project.name, project_id))
+            let verify = async {
+                let (readback, _) = load_calendar_submit_form(client, url, submit.date).await?;
+                let (entry_time, exit_time, project_id) =
+                    parse_saved_grid_values(&readback, &employee_id, submit.date, row_name)?;
+                let expected_project_id = resolved_project.map(|project| project.id.as_str());
+                let entry_matches = if submit.clear_entry {
+                    entry_time.is_none()
+                } else {
+                    submit.entry_time.as_ref().is_none_or(|entry| {
+                        normalized_time(Some(entry)) == normalized_time(entry_time.as_deref())
+                    })
+                };
+                let exit_matches = if submit.clear_exit {
+                    exit_time.is_none()
+                } else {
+                    submit.exit_time.as_ref().is_none_or(|exit| {
+                        normalized_time(Some(exit)) == normalized_time(exit_time.as_deref())
+                    })
+                };
+                let project_matches = expected_project_id
+                    .is_none_or(|project| project_id.as_deref() == Some(project));
+                if !entry_matches || !exit_matches || !project_matches {
+                    bail!(
+                        "Hilan did not confirm the requested entry, exit and project values for {}",
+                        submit.date.strftime("%Y-%m-%d")
+                    );
                 }
-                _ => resolved_project_name,
-            };
-            resolved_project_id = project_id.or(resolved_project_id);
+                Ok(project_id)
+            }
+            .await;
+            match verify {
+                Ok(project_id) => resolved_project_id = project_id.or(resolved_project_id),
+                Err(err) => {
+                    return Err(AttendanceSubmitOutcomeUnknown(format!("{err:#}")).into());
+                }
+            }
         }
     }
 
@@ -3360,10 +3401,12 @@ mod tests {
         assert_eq!(reports[0].object_id, "obj-blank");
         assert_eq!(reports[1].object_id, "obj-481");
         assert!(reports[1].is_absence);
-        let (entry, exit, project) = parse_saved_grid_values(&html, "460627", date).unwrap();
+        let (entry, exit, project) =
+            parse_saved_grid_values(&html, "460627", date, "row_0_1").unwrap();
         assert_eq!(entry.as_deref(), Some("09:00"));
         assert_eq!(exit.as_deref(), Some("18:00"));
         assert_eq!(project.as_deref(), Some("481"));
+        assert_eq!(normalized_time(Some("9:00:00")).as_deref(), Some("09:00"));
 
         // 2. Guessed symbol (no <option selected>) must NOT mark verified=true
         let unguessed_html = format!(

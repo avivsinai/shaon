@@ -3244,6 +3244,56 @@ mod tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn calendar_submit_mismatched_readback_is_unknown_and_not_retried() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("calendar-submit-clears");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let short_id = 27;
+        let saved = saved_calendar_html(employee_id, date, short_id, None)
+            .replace("value=\"18:00\"", "value=\"09:00:00\"");
+        let (base_url, handle, _) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_delta_fragment(employee_id, date, short_id),
+            )]),
+            http_response(&bootstrap_response(employee_id, short_id), "application/json"),
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &saved)]),
+        ]);
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: None,
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("mismatched saved exit must be unknown outcome");
+        assert_eq!(err.code, "attendance_submit_outcome_unknown");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn calendar_submit_save_uses_requested_selected_day_after_refresh() {
         let _env_guard = crate::config::test_env_lock().lock().unwrap();
         let home = test_home_dir("calendar-submit-selected-day");
@@ -4415,7 +4465,7 @@ mod tests {
             .expect("submit day with project");
 
         assert!(preview.executed);
-        assert_eq!(preview.debug_field("project"), Some("1001 - alpha (1001)"));
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
         assert_eq!(preview.debug_field("project_id"), Some("1001"));
 
         let requests = recorded.lock().unwrap();
@@ -4603,7 +4653,7 @@ mod tests {
             .expect("multi-step fix with project");
 
         assert!(preview.executed);
-        assert_eq!(preview.debug_field("project"), Some("1001 - alpha (1001)"));
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
 
         let requests = recorded.lock().unwrap();
         assert_eq!(requests.len(), 10);
@@ -4832,7 +4882,7 @@ mod tests {
             .expect("minimal delete delta must reload grid and succeed");
 
         assert!(preview.executed);
-        assert_eq!(preview.debug_field("project"), Some("1001 - alpha (1001)"));
+        assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
 
         let requests = recorded.lock().unwrap();
         assert_eq!(requests.len(), 10);
