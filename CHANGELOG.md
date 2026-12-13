@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.6] - 2026-12-13
 ### Fixed
 - Project reporting now accepts an empty calendar slot when Hilanet displays a default work type but has no saved attendance record.
+
 
 ## [0.14.5] - 2026-12-13
 ### Fixed
