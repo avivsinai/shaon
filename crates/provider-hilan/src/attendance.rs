@@ -242,6 +242,7 @@ struct ParsedCalendarReportRow {
     exit_time: Option<String>,
     project_id: Option<String>,
     project_is_empty: bool,
+    time_cells_empty: bool,
     symbol_code: Option<String>,
     symbol_name: Option<String>,
     is_absence: bool,
@@ -2688,6 +2689,7 @@ fn pair_calendar_reports(
             && !dom.is_absence
             && dom.entry_time.as_deref() == Some("")
             && dom.exit_time.as_deref() == Some("")
+            && dom.time_cells_empty
             && dom.project_is_empty
         {
             return Ok((Vec::new(), true));
@@ -2848,16 +2850,29 @@ fn parse_calendar_report_rows_from_dom(
             controls.next().is_none().then_some(input)
         };
         let time_value = |field: &str| {
-            let input = unique_input(calendar_row_field(&prefix, field, &row_name))?;
+            let Some(input) = unique_input(calendar_row_field(&prefix, field, &row_name)) else {
+                return (None, false);
+            };
+            // Readback prefers the input, including an explicit clear. An empty
+            // slot also needs independent evidence from the enclosing cell.
             let cell = input.parent().and_then(ElementRef::wrap);
-            input
+            let value = input
                 .value()
                 .attr("value")
                 .or_else(|| cell?.value().attr("ov"))
-                .map(|value| value.trim().to_owned())
+                .map(|value| value.trim().to_owned());
+            let cell_empty = input
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .find(|element| element.value().name() == "td")
+                .is_some_and(|cell| {
+                    cell.value().attr("ov").is_none_or(|v| v.trim().is_empty())
+                        && cell_visible_text(&cell).is_empty()
+                });
+            (value, cell_empty)
         };
-        let entry_time = time_value(FIELD_MANUAL_ENTRY);
-        let exit_time = time_value(FIELD_MANUAL_EXIT);
+        let (entry_time, entry_cell_empty) = time_value(FIELD_MANUAL_ENTRY);
+        let (exit_time, exit_cell_empty) = time_value(FIELD_MANUAL_EXIT);
         // Hilanet creates the hidden project field on demand. Only absence
         // or a single blank hidden input proves the slot has no project.
         let project_name = format!("{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00$value");
@@ -2891,6 +2906,7 @@ fn parse_calendar_report_rows_from_dom(
             entry_time,
             exit_time,
             project_id,
+            time_cells_empty: entry_cell_empty && exit_cell_empty,
             project_is_empty: project_value.is_some_and(|value| value.trim().is_empty()),
             symbol_code,
             symbol_name,
@@ -3905,6 +3921,25 @@ mod tests {
         assert!(verified);
         assert!(reports.is_empty());
         assert!(parse_saved_grid_values(&html, "460627", date, "row_0_0").is_err());
+
+        for field in [&entry, &exit] {
+            let grid_with_time = grid.replace(
+                &format!(r#"<td><input name="{field}""#),
+                &format!(r#"<td ov="09:00"><input name="{field}""#),
+            );
+            let with_cell_time = page(&grid_with_time, serde_json::json!([empty]));
+            assert!(!parse(&with_cell_time).1, "recorded cell time in {field}");
+            let visible_time = with_cell_time.replace(r#"<td ov="09:00">"#, "<td>09:00");
+            assert!(!parse(&visible_time).1);
+
+            let mut saved = empty.clone();
+            saved["ID"] = serde_json::json!("saved");
+            saved["Symbol"] = serde_json::json!({"First": "120"});
+            let saved_html = page(&grid_with_time, serde_json::json!([saved]));
+            let (row, _) = parse_saved_grid_values(&saved_html, "460627", date, "row_0_0").unwrap();
+            assert_eq!(row.entry_time.as_deref(), Some(""));
+            assert_eq!(row.exit_time.as_deref(), Some(""));
+        }
 
         let name = format!("{prefix}$cellOf_{FIELD_PROJECT}_row_0_0$ctl00$value");
         let with_project =
