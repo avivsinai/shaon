@@ -3206,6 +3206,10 @@ pub fn resolve_auto_fill_type(
     );
 }
 
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod properties;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -48,6 +48,7 @@ urlencoding = "2"
 zeroize = "1"
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 unsafe_code = "warn"
 rust_2018_idioms = "warn"
 
