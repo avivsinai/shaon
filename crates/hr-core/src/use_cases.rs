@@ -525,14 +525,38 @@ pub async fn auto_fill<P: AttendanceProvider>(
                         .map(str::to_string)
                         .or_else(|| options.project.clone()),
                 ),
-                Err(mut err) if err.code == "two_factor_required" => {
-                    if !filled.is_empty() {
+                Err(mut err)
+                    if err.code == "two_factor_required"
+                        || err.code == "attendance_submit_outcome_unknown" =>
+                {
+                    let is_unknown_save = err.code == "attendance_submit_outcome_unknown";
+                    let stopped_before_date = if is_unknown_save {
+                        candidates
+                            .iter()
+                            .position(|(candidate, _)| candidate == date)
+                            .and_then(|index| candidates.get(index + 1))
+                            .map(|(next, _)| next.clone())
+                    } else {
+                        Some(date.clone())
+                    };
+                    let unknown_day = is_unknown_save.then(|| AutoFillDayResult {
+                        date: date.clone(),
+                        attendance_type: options.type_display.clone(),
+                        hours: hours_display.clone(),
+                        project: options.project.clone(),
+                        status: "failed".to_string(),
+                        error: Some(err.to_string()),
+                    });
+                    if !filled.is_empty() || is_unknown_save {
                         let completed_days: Vec<&AutoFillDayResult> = filled
                             .iter()
                             .filter(|day| day.status == "success")
                             .collect();
-                        let failed_days: Vec<&AutoFillDayResult> =
-                            filled.iter().filter(|day| day.status == "failed").collect();
+                        let failed_days: Vec<&AutoFillDayResult> = filled
+                            .iter()
+                            .filter(|day| day.status == "failed")
+                            .chain(unknown_day.as_ref())
+                            .collect();
 
                         let mut progress_parts = Vec::new();
                         if !completed_days.is_empty() {
@@ -565,7 +589,7 @@ pub async fn auto_fill<P: AttendanceProvider>(
                             err.message = format!(
                                 "{} Stopped before {} after {}.",
                                 err.message,
-                                date,
+                                stopped_before_date.as_deref().unwrap_or("the remaining days"),
                                 progress_parts.join(" and "),
                             );
                         }
@@ -579,14 +603,14 @@ pub async fn auto_fill<P: AttendanceProvider>(
                                 map.insert("failed_days".to_string(), failed_json);
                                 map.insert(
                                     "stopped_before_date".to_string(),
-                                    serde_json::Value::String(date.clone()),
+                                    serde_json::to_value(stopped_before_date).unwrap_or_default(),
                                 );
                             }
                             _ => {
                                 err.details = Some(serde_json::json!({
                                     "completed_days": completed_json,
                                     "failed_days": failed_json,
-                                    "stopped_before_date": date,
+                                    "stopped_before_date": stopped_before_date,
                                 }));
                             }
                         }

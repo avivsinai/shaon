@@ -707,7 +707,7 @@ impl AttendanceProvider for FailureThenTwoFactorSubmitProvider {
 }
 
 #[tokio::test]
-async fn auto_fill_preserves_prior_failed_days_when_stopped_for_two_factor() {
+async fn auto_fill_stops_on_unknown_save_outcome_with_progress_details() {
     let calendar = MonthCalendar {
         month: Date::new(2026, 4, 1).unwrap(),
         employee_id: "e-1".to_string(),
@@ -753,12 +753,15 @@ async fn auto_fill_preserves_prior_failed_days_when_stopped_for_two_factor() {
         },
     )
     .await
-    .expect_err("auto_fill must stop on two_factor_required");
+    .expect_err("auto_fill must stop when a save outcome is unknown");
 
-    assert_eq!(err.code, "two_factor_required");
+    assert_eq!(err.code, "attendance_submit_outcome_unknown");
+    assert_eq!(provider.calls, 1, "auto_fill must not submit another day");
     assert!(err.message.contains("2026-04-05"));
     assert!(err.message.contains("outcome unknown"));
-    let details = err.details.expect("details present");
+    let details = err.details.expect("unknown save must include progress");
+    assert_eq!(details["completed_days"].as_array().unwrap().len(), 0);
+    assert_eq!(details["stopped_before_date"], "2026-04-06 Mon");
     let failed = details["failed_days"]
         .as_array()
         .expect("failed_days array");
