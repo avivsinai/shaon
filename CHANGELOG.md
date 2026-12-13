@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- `attendance status` and MCP `shaon_status` keep the base calendar available when optional exit-time enrichment fails.
 
 ## [0.14.3] - 2026-12-13
 ### Fixed

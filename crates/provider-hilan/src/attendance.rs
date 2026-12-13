@@ -798,7 +798,7 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
         client.base_url
     );
     let selected = format!(",{}", selected_days.join(","));
-    let response = client
+    let response = match client
         .post_aspx_async_event_write(
             &url,
             &fields,
@@ -813,7 +813,14 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
             "",
             false,
         )
-        .await?;
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!("optional attendance exit lookup failed; exit times left empty");
+            return Ok(calendar);
+        }
+    };
     let entries = crate::client::parse_aspx_delta(&response);
     let html = entries
         .into_iter()
