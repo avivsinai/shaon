@@ -145,6 +145,10 @@ Key form fields (full set scraped dynamically at runtime — do not hardcode):
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$cellOf_CompletionToStandard_EmployeeReports_row_0_0$CompletionToStandard_EmployeeReports_row_0_0` | Auto-fill to standard hours | `on` |
 | `ctl00$mp$RG_Days_{empId}_{YYYY}_{MM}$btnSave` | Submit button | `שמירה` |
 
+### Empty attendance slots
+
+Hilanet can render a work type through the symbol cell's `ov` attribute on a new `row_0_0` while returning an all-zero object ID and `Symbol: null` in `RowData`. Identical copies of this placeholder can appear twice. A single in-scope slot with blank entry and exit controls and no saved project ID can then be treated as empty. The default does not confirm a save. Project reporting still requires the picker on the target row.
+
 ### Edit-Lock Signal
 
 The `RefreshSelectedDays` delta declares the self-service window as `"MinDate"`/`"MaxDate"` on `HReportsGridControlBehavior`. For a day outside that window, Hilan renders the grid's edit inputs and save button with `disabled="disabled"`; that rendered attribute is the authoritative "cannot edit" signal.

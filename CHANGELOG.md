@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Project reporting now accepts an empty calendar slot when Hilanet displays a default work type but has no saved attendance record.
+
 ## [0.14.5] - 2026-12-13
 ### Fixed
 - `attendance status` and MCP `shaon_status` report actual entry and exit times instead of treating the calendar's total hours as an entry. The existing JSON `total_hours` field is now populated from visual duration cells and retained when optional grid details are unavailable or ambiguous. Auto-fill skips duration-only reported days as already filled.

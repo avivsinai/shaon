@@ -245,10 +245,11 @@ struct ParsedCalendarReportRow {
     symbol_name: Option<String>,
     is_absence: bool,
     symbol_explicitly_selected: bool,
+    symbol_from_cell: bool,
     matches_target_scope: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 struct RowDataSymbol {
     #[serde(rename = "First")]
     first: Option<String>,
@@ -256,7 +257,7 @@ struct RowDataSymbol {
     second: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 struct RowDataEntry {
     #[serde(rename = "ID")]
     id: String,
@@ -2673,6 +2674,25 @@ fn pair_calendar_reports(
     }
 
     let data_rows = parse_row_data_entries(html, date)?;
+    // A new slot can display a default via td[ov] even though Hilan has
+    // no saved symbol. Never turn that default into a report or a save receipt.
+    if let ([dom], [data]) = (dom_rows.as_slice(), data_rows.as_slice()) {
+        if data.id == EMPTY_OBJECT_ID
+            && data.symbol.is_none()
+            && !data.is_range
+            && row_data_report_date_to_iso_utc(data).is_some()
+            && dom.matches_target_scope
+            && extract_request_row_name(&dom.row_name) == "row_0_0"
+            && dom.symbol_from_cell
+            && !dom.is_absence
+            && dom.entry_time.as_deref() == Some("")
+            && dom.exit_time.as_deref() == Some("")
+            && dom.project_id.is_none()
+        {
+            return Ok((Vec::new(), true));
+        }
+    }
+
     let dom_count = dom_rows.len();
     let mut used = vec![false; data_rows.len()];
     let mut reports = Vec::with_capacity(dom_count);
@@ -2862,6 +2882,11 @@ fn parse_calendar_report_rows_from_dom(
             symbol_name,
             is_absence,
             symbol_explicitly_selected,
+            symbol_from_cell: explicit_selected.is_some_and(|option| {
+                option.value().attr("selected").is_none()
+                    && select.value().attr("name")
+                        == Some(calendar_row_field(&prefix, FIELD_SYMBOL, &row_name).as_str())
+            }),
             matches_target_scope: row_id.contains(&expected_row_prefix),
         });
     }
@@ -2881,15 +2906,15 @@ fn parse_row_data_entries(html: &str, date: Date) -> Result<Vec<RowDataEntry>> {
     })?;
     let rows: Vec<RowDataEntry> = serde_json::from_str(&decoded)
         .with_context(|| format!("parse RowData array for {}", date.strftime("%Y-%m-%d")))?;
-    let mut unique = Vec::new();
+    let mut unique: Vec<RowDataEntry> = Vec::new();
     for row in rows {
         if row.is_report_deleted {
             continue;
         }
-        if unique
-            .iter()
-            .any(|existing: &RowDataEntry| existing.id == row.id)
-        {
+        if let Some(existing) = unique.iter().find(|existing| existing.id == row.id) {
+            if row.id == EMPTY_OBJECT_ID && existing != &row {
+                bail!("conflicting empty calendar slots for {date}");
+            }
             continue;
         }
         unique.push(row);
@@ -3834,6 +3859,63 @@ mod tests {
             verify(&missing_exit, "work-day", &submit).is_err(),
             "a missing exit control cannot confirm a clear"
         );
+    }
+
+    #[test]
+    fn default_symbol_on_empty_slot_is_not_a_saved_report() {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let prefix = day_field_prefix("460627", date);
+        let symbol = calendar_row_field(&prefix, FIELD_SYMBOL, "row_0_0");
+        let entry = calendar_row_field(&prefix, FIELD_MANUAL_ENTRY, "row_0_0");
+        let exit = calendar_row_field(&prefix, FIELD_MANUAL_EXIT, "row_0_0");
+        let grid = format!(
+            r#"<table><tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_0">
+                <td ov="120"><select name="{symbol}"><option value="120">home</option></select></td>
+                <td><input name="{entry}" value=""></td>
+                <td><input name="{exit}" value=""></td>
+                <td><input name="{prefix}$cellOf_{FIELD_PROJECT}_row_0_0$ctl00"></td>
+            </tr></table>"#
+        );
+        let empty = serde_json::json!({
+            "ID": EMPTY_OBJECT_ID, "IsRange": false, "EmployeeId": 27,
+            "ReportDate": "/Date(1775768400000)/", "IsReportDeleted": false, "Symbol": null
+        });
+        let page = |grid: &str, rows: serde_json::Value| {
+            let data = serde_json::to_string(&rows.to_string()).unwrap();
+            format!(r#"{grid}<script>{{"RowData":{data},"RowDate":"2026-4-10"}}</script>"#)
+        };
+        let html = page(&grid, serde_json::json!([empty, empty]));
+        let parse =
+            |html: &str| parse_calendar_existing_reports_checked(html, "460627", date).unwrap();
+        let (reports, verified) = parse(&html);
+        assert!(verified);
+        assert!(reports.is_empty());
+        assert!(parse_saved_grid_values(&html, "460627", date, "row_0_0").is_err());
+
+        for invalid in [
+            html.replace(EMPTY_OBJECT_ID, "existing"),
+            html.replace(r#"ov="120""#, ""),
+            html.replace(r#"value="""#, r#"value="09:00""#),
+            html.replace(&entry, "missing"),
+            html.replace(&symbol, "wrong-control"),
+            html.replace("<option ", "<option selected "),
+            html.replace("<option ", r#"<option isabsencesymbol="true" "#),
+            html.replace("row_0_0", "row_0_1"),
+            html.replace("460627", "999999"),
+            format!("{grid}{html}"),
+        ] {
+            assert!(!parse(&invalid).1);
+        }
+        let mut conflicting = empty.clone();
+        conflicting["Symbol"] = serde_json::json!({"First": "481"});
+        let conflicting_html = page(&grid, serde_json::json!([empty, conflicting]));
+        assert!(
+            parse_calendar_existing_reports_checked(&conflicting_html, "460627", date).is_err()
+        );
+
+        let mut existing = empty.clone();
+        existing["ID"] = serde_json::json!("existing");
+        assert!(!parse(&page(&grid, serde_json::json!([empty, existing]))).1);
     }
 
     #[test]
