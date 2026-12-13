@@ -6,8 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.14.2] - 2026-12-13
 ### Fixed
 - Calendar saves now verify the attendance type, record identity, cleared times and hidden project ID. If Hilan cannot confirm a change, Shaon reports an unknown outcome and does not retry the save.
+
 
 ## [0.14.1] - 2026-12-13
 ### Fixed
