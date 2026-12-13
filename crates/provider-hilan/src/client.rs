@@ -2134,15 +2134,15 @@ mod tests {
             <input type="hidden" name="ctl00$mp$hCurrentItemId" value="460627" />
             </form><table><tr><td class="cDIES CSD" Days="9831" aria-label="1" title="9:00">
             <table><tr><td class="dTS">1</td></tr><tr><td class="calendarMessageCell"><div class="cDM">9:00</div></td></tr></table>
-            </td><td class="cDIES CSD" Days="9832" aria-label="2" title="9:00">
-            <table><tr><td class="dTS">2</td></tr><tr><td class="calendarMessageCell"><div class="cDM">9:00</div></td></tr></table>
+            </td><td class="cDIES CSD" Days="9837" aria-label="7" title="5:55">
+            <table><tr><td class="dTS">7</td></tr><tr><td class="calendarMessageCell"><div class="cDM">5:55</div></td></tr></table>
             </td></tr></table></html>"#;
-        let selected_day = |day: i8, row: i8, exit: &str| {
+        let selected_day = |day: i8, row: i8, entry: &str, exit: &str| {
             format!(
                 r#"<table><tr id="ctl00_mp_RG_Days_460627_2026_12_row_{row}">
                 <td id="cellOf_ReportDate_row_{row}" ov="{day:02}/12 יום"></td><td><table>
                 <tr id="ctl00_mp_RG_Days_460627_2026_12_EmployeeReports_row_{row}_1">
-                <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualEntry_EmployeeReports_row_{row}_1$ManualEntry_EmployeeReports_row_{row}_1" value="9:00" /></td>
+                <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualEntry_EmployeeReports_row_{row}_1$ManualEntry_EmployeeReports_row_{row}_1" value="{entry}" /></td>
                 <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualExit_EmployeeReports_row_{row}_1$ManualExit_EmployeeReports_row_{row}_1" value="{exit}" /></td>
                 </tr></table></td></tr></table>"#
             )
@@ -2154,8 +2154,8 @@ mod tests {
                 "ctl00_mp_upDays",
                 &format!(
                     "{}{}",
-                    selected_day(1, 1, "18:00"),
-                    selected_day(2, 2, "17:45")
+                    selected_day(1, 1, "09:00", "18:00"),
+                    selected_day(7, 0, "09:30", "15:25")
                 ),
             )]),
         ]);
@@ -2178,11 +2178,18 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         let body = parse_form_body(&requests[1].body);
-        assert_eq!(body.get("__calendarSelectedDays").unwrap(), ",9831,9832");
+        assert_eq!(body.get("__calendarSelectedDays").unwrap(), ",9831,9837");
         assert_eq!(requests[1].method, "POST");
-        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("09:00"));
         assert_eq!(calendar.days[0].exit_time.as_deref(), Some("18:00"));
-        assert_eq!(calendar.days[1].exit_time.as_deref(), Some("17:45"));
+        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("9:00"));
+        assert_eq!(
+            calendar.days[1].entry_time.as_deref(),
+            Some("09:30"),
+            "status entry must not be the total-hours cell"
+        );
+        assert_eq!(calendar.days[1].exit_time.as_deref(), Some("15:25"));
+        assert_eq!(calendar.days[1].total_hours.as_deref(), Some("5:55"));
     }
 
     #[tokio::test]
@@ -2214,8 +2221,12 @@ mod tests {
                 .expect("status must succeed when optional exit lookup fails");
         server.join().unwrap();
         assert_eq!(calendar.days.len(), 1);
-        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        assert_eq!(
+            calendar.days[0].entry_time, None,
+            "failed lookup must not expose total hours as entry"
+        );
         assert_eq!(calendar.days[0].exit_time, None);
+        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("9:00"));
     }
 
     #[test]

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- `attendance status` and MCP `shaon_status` report actual entry and exit times instead of treating the calendar's total hours as an entry. The new JSON `total_hours` field retains those hours when optional grid details are unavailable or ambiguous.
 
 ## [0.14.4] - 2026-12-13
 ### Fixed

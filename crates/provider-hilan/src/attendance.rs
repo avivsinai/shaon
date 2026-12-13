@@ -776,6 +776,7 @@ async fn probe_month_days(
 
 pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Result<MonthCalendar> {
     let (mut calendar, fields, can_batch) = read_calendar_with_fields(client, month).await?;
+    prepare_status_days(&mut calendar);
     if !can_batch {
         return Ok(calendar);
     }
@@ -783,9 +784,7 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
         .days
         .iter()
         .filter(|day| {
-            day.entry_time.is_some()
-                && day.exit_time.is_none()
-                && day.source == hr_core::AttendanceSource::UserReported
+            day.total_hours.is_some() && day.source == hr_core::AttendanceSource::UserReported
         })
         .map(|day| calendar_selected_day_value(day.date))
         .collect();
@@ -817,7 +816,9 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
     {
         Ok(response) => response,
         Err(_) => {
-            tracing::warn!("optional attendance exit lookup failed; exit times left empty");
+            tracing::warn!(
+                "optional attendance detail lookup failed; entry and exit times left empty"
+            );
             return Ok(calendar);
         }
     };
@@ -830,17 +831,31 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
         .map(|(_, content)| content)
         .collect::<Vec<_>>()
         .join("\n");
-    merge_status_exits(&mut calendar, &html);
+    merge_status_details(&mut calendar, &html);
     Ok(calendar)
 }
 
-fn merge_status_exits(calendar: &mut MonthCalendar, html: &str) {
+fn prepare_status_days(calendar: &mut MonthCalendar) {
+    for day in &mut calendar.days {
+        if day.source != hr_core::AttendanceSource::UserReported {
+            continue;
+        }
+        // Visual calendar cells contain total hours, not clock-in time. Real
+        // entry and exit values exist only in the selected-day report grid.
+        if day.total_hours.is_none() {
+            day.total_hours = day.entry_time.take();
+        } else {
+            day.entry_time = None;
+        }
+        day.exit_time = None;
+    }
+}
+
+fn merge_status_details(calendar: &mut MonthCalendar, html: &str) {
     let document = Html::parse_document(html);
     let row_selector = Selector::parse("tr").expect("valid table row selector");
     for day in calendar.days.iter_mut().filter(|day| {
-        day.entry_time.is_some()
-            && day.exit_time.is_none()
-            && day.source == hr_core::AttendanceSource::UserReported
+        day.total_hours.is_some() && day.source == hr_core::AttendanceSource::UserReported
     }) {
         let day_prefix = day_field_prefix(&calendar.employee_id, day.date);
         let outer_prefix = format!("{}_row_", day_prefix.replace('$', "_"));
@@ -922,10 +937,8 @@ fn merge_status_exits(calendar: &mut MonthCalendar, html: &str) {
         }
         pairs.sort();
         pairs.dedup();
-        if !invalid
-            && pairs.len() == 1
-            && normalized_time(day.entry_time.as_deref()) == Some(pairs[0].0.clone())
-        {
+        if !invalid && pairs.len() == 1 {
+            day.entry_time = Some(pairs[0].0.clone());
             day.exit_time = Some(pairs[0].1.clone());
         }
     }
@@ -3254,7 +3267,7 @@ mod tests {
     }
 
     #[test]
-    fn status_exits_match_reversed_indexed_days_without_changing_entries() {
+    fn status_details_match_reversed_indexed_days_and_keep_totals() {
         fn day(day: i8, entry: &str) -> CalendarDay {
             CalendarDay {
                 date: Date::new(2026, 12, day).unwrap(),
@@ -3264,7 +3277,7 @@ mod tests {
                 entry_time: Some(entry.to_string()),
                 exit_time: None,
                 attendance_type: Some(LABEL_WORK_DAY.to_string()),
-                total_hours: Some("unchanged".to_string()),
+                total_hours: None,
                 source: hr_core::AttendanceSource::UserReported,
             }
         }
@@ -3288,24 +3301,30 @@ mod tests {
             selected_day(2, "09:00:00", "18:00:00"),
             selected_day(1, "09:00", "17:45")
         );
-        merge_status_exits(&mut calendar, &html);
-        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        prepare_status_days(&mut calendar);
+        merge_status_details(&mut calendar, &html);
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("09:00"));
         assert_eq!(calendar.days[0].exit_time.as_deref(), Some("17:45"));
-        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("unchanged"));
+        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[1].entry_time.as_deref(), Some("09:00"));
         assert_eq!(calendar.days[1].exit_time.as_deref(), Some("18:00"));
+        assert_eq!(calendar.days[2].entry_time, None);
         assert_eq!(calendar.days[2].exit_time, None);
 
         let mut ambiguous = MonthCalendar {
             days: vec![day(1, "9:00")],
             ..calendar
         };
+        prepare_status_days(&mut ambiguous);
         let html = format!(
             "{}{}",
             selected_day(1, "09:00", "17:45"),
             selected_day(1, "09:00", "18:00")
         );
-        merge_status_exits(&mut ambiguous, &html);
+        merge_status_details(&mut ambiguous, &html);
+        assert_eq!(ambiguous.days[0].entry_time, None);
         assert_eq!(ambiguous.days[0].exit_time, None);
+        assert_eq!(ambiguous.days[0].total_hours.as_deref(), Some("9:00"));
 
         let split = selected_day(1, "09:00", "18:00")
             .replace(r#"value="18:00""#, r#"value="""#)
@@ -3314,7 +3333,9 @@ mod tests {
             days: vec![day(1, "9:00")],
             ..ambiguous
         };
-        merge_status_exits(&mut split_calendar, &split);
+        prepare_status_days(&mut split_calendar);
+        merge_status_details(&mut split_calendar, &split);
+        assert_eq!(split_calendar.days[0].entry_time, None);
         assert_eq!(split_calendar.days[0].exit_time, None);
 
         let duplicate_exit = selected_day(1, "09:00", "18:00").replace(
@@ -3325,7 +3346,9 @@ mod tests {
             days: vec![day(1, "9:00")],
             ..split_calendar
         };
-        merge_status_exits(&mut duplicate_calendar, &duplicate_exit);
+        prepare_status_days(&mut duplicate_calendar);
+        merge_status_details(&mut duplicate_calendar, &duplicate_exit);
+        assert_eq!(duplicate_calendar.days[0].entry_time, None);
         assert_eq!(duplicate_calendar.days[0].exit_time, None);
 
         let duplicate_date = selected_day(1, "09:00", "18:00").replace(
@@ -3336,7 +3359,9 @@ mod tests {
             days: vec![day(1, "9:00")],
             ..duplicate_calendar
         };
-        merge_status_exits(&mut duplicate_date_calendar, &duplicate_date);
+        prepare_status_days(&mut duplicate_date_calendar);
+        merge_status_details(&mut duplicate_date_calendar, &duplicate_date);
+        assert_eq!(duplicate_date_calendar.days[0].entry_time, None);
         assert_eq!(duplicate_date_calendar.days[0].exit_time, None);
     }
 
