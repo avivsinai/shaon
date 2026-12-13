@@ -2180,14 +2180,14 @@ mod tests {
         let body = parse_form_body(&requests[1].body);
         assert_eq!(body.get("__calendarSelectedDays").unwrap(), ",9831,9837");
         assert_eq!(requests[1].method, "POST");
-        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("09:00"));
-        assert_eq!(calendar.days[0].exit_time.as_deref(), Some("18:00"));
-        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("9:00"));
         assert_eq!(
             calendar.days[1].entry_time.as_deref(),
             Some("09:30"),
             "status entry must not be the total-hours cell"
         );
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("09:00"));
+        assert_eq!(calendar.days[0].exit_time.as_deref(), Some("18:00"));
+        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("9:00"));
         assert_eq!(calendar.days[1].exit_time.as_deref(), Some("15:25"));
         assert_eq!(calendar.days[1].total_hours.as_deref(), Some("5:55"));
     }

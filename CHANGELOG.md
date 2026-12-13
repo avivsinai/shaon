@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 ### Fixed
-- `attendance status` and MCP `shaon_status` report actual entry and exit times instead of treating the calendar's total hours as an entry. The new JSON `total_hours` field retains those hours when optional grid details are unavailable or ambiguous.
+- `attendance status` and MCP `shaon_status` report actual entry and exit times instead of treating the calendar's total hours as an entry. The existing JSON `total_hours` field is now populated from visual duration cells and retained when optional grid details are unavailable or ambiguous. Auto-fill skips duration-only reported days as already filled.
 
 ## [0.14.4] - 2026-12-13
 ### Fixed
