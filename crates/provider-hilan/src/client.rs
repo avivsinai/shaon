@@ -2588,6 +2588,30 @@ mod tests {
         )
     }
 
+    fn saved_calendar_html(
+        employee_id: &str,
+        date: Date,
+        employee_short_id: u32,
+        project_id: Option<&str>,
+    ) -> String {
+        let mut html = calendar_selection_html(employee_id, date, false, employee_short_id);
+        html = html.replace(
+            "type=\"text\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualEntry_EmployeeReports_row_0_0_ManualEntry_EmployeeReports_row_0_0\"",
+            "type=\"text\" value=\"09:00\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualEntry_EmployeeReports_row_0_0_ManualEntry_EmployeeReports_row_0_0\"",
+        );
+        html = html.replace(
+            "type=\"text\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualExit_EmployeeReports_row_0_0_ManualExit_EmployeeReports_row_0_0\"",
+            "type=\"text\" value=\"18:00\" id=\"ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualExit_EmployeeReports_row_0_0_ManualExit_EmployeeReports_row_0_0\"",
+        );
+        if let Some(project_id) = project_id {
+            html = html.replace(
+                "</select></td>",
+                &format!("</select></td><td><input name=\"$cellOf_Project.ProjectForView_EmployeeReports_row_0_0$ctl00$value\" value=\"{project_id}|{project_id}:alpha\" /></td>"),
+            );
+        }
+        html
+    }
+
     fn change_to_work_from_home(date: Date) -> AttendanceChange {
         AttendanceChange {
             date,
@@ -3049,6 +3073,12 @@ mod tests {
                 &calendar_selection_delta_fragment(employee_id, date, employee_short_id),
             )]),
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, None),
+            )]),
         ]);
 
         let calendar_url =
@@ -3077,7 +3107,7 @@ mod tests {
         );
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 6);
+        assert_eq!(requests.len(), 8);
 
         assert_eq!(requests[0].method, "GET");
         assert_eq!(
@@ -3214,6 +3244,59 @@ mod tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn calendar_submit_mismatched_readback_is_unknown_and_not_retried() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("calendar-submit-clears");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let short_id = 27;
+        let saved = saved_calendar_html(employee_id, date, short_id, None)
+            .replace("value=\"18:00\"", "value=\"09:00:00\"");
+        let (base_url, handle, _) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_delta_fragment(employee_id, date, short_id),
+            )]),
+            http_response(
+                &bootstrap_response(employee_id, short_id),
+                "application/json",
+            ),
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &saved)]),
+        ]);
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let err = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: Some("120".to_string()),
+                    use_default_attendance_type: false,
+                    entry_time: Some("09:00".to_string()),
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: None,
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await
+            .expect_err("mismatched saved exit must be unknown outcome");
+        assert_eq!(err.code, "attendance_submit_outcome_unknown");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn calendar_submit_save_uses_requested_selected_day_after_refresh() {
         let _env_guard = crate::config::test_env_lock().lock().unwrap();
         let home = test_home_dir("calendar-submit-selected-day");
@@ -3239,6 +3322,15 @@ mod tests {
                 "application/json",
             ),
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(
+                &calendar_form_html_with_selected_day(employee_id, "9587"),
+                "text/html; charset=utf-8",
+            ),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, None),
+            )]),
         ]);
 
         let calendar_url =
@@ -3268,7 +3360,7 @@ mod tests {
         assert!(preview.executed);
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
 
         let refresh_body = parse_form_body(&requests[1].body);
         assert_eq!(
@@ -3372,6 +3464,12 @@ mod tests {
                 "application/json",
             ),
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, None),
+            )]),
         ]);
 
         let client = build_test_client(base_url, true);
@@ -3399,7 +3497,7 @@ mod tests {
         assert!(preview.executed);
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
         let save_body = parse_form_body(&requests[3].body);
         let dirty_json = save_body
             .get("ctl00_mp_RG_Days_460627_2026_04_reportsGrid_data")
@@ -3450,6 +3548,12 @@ mod tests {
                 &calendar_selection_html(employee_id, date, false, employee_short_id),
             )]),
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, None),
+            )]),
         ]);
 
         let client = build_test_client(base_url, true);
@@ -3476,7 +3580,7 @@ mod tests {
         );
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 9);
 
         let delete_body = parse_form_body(&requests[5].body);
         assert_eq!(
@@ -4333,6 +4437,12 @@ mod tests {
                 "application/json",
             ),
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, Some("1001")),
+            )]),
         ]);
 
         let client = build_test_client(base_url, true);
@@ -4359,9 +4469,10 @@ mod tests {
 
         assert!(preview.executed);
         assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
+        assert_eq!(preview.debug_field("project_id"), Some("1001"));
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 7);
         assert_eq!(
             requests[2].path,
             "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects"
@@ -4527,6 +4638,12 @@ mod tests {
             )]),
             // 7: POST calendar save with project
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, Some("1001")),
+            )]),
         ]);
 
         let client = build_test_client(base_url, true);
@@ -4542,7 +4659,7 @@ mod tests {
         assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 8);
+        assert_eq!(requests.len(), 10);
         let project_lookups = requests
             .iter()
             .filter(|r| r.path == "/Hilannetv2/Services/Public/WS/HUtilService.asmx/GetProjects")
@@ -4737,6 +4854,12 @@ mod tests {
             ),
             // 7: Final calendar save POST
             async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &saved_calendar_html(employee_id, date, employee_short_id, Some("1001")),
+            )]),
         ]);
 
         let client = build_test_client(base_url, true);
@@ -4765,7 +4888,7 @@ mod tests {
         assert_eq!(preview.debug_field("project"), Some("1001 - alpha"));
 
         let requests = recorded.lock().unwrap();
-        assert_eq!(requests.len(), 8);
+        assert_eq!(requests.len(), 10);
         let save_body = parse_form_body(&requests[7].body);
         assert_eq!(
             save_body

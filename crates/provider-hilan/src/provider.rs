@@ -268,8 +268,11 @@ impl HilanProvider {
             return Self::map_error(default_code, err);
         }
 
+        let unknown_outcome = err
+            .chain()
+            .any(|cause| cause.is::<crate::attendance::AttendanceSubmitOutcomeUnknown>());
         let message = format!("{err:#}");
-        let code = if message.contains("outcome unknown") {
+        let code = if unknown_outcome || message.contains("outcome unknown") {
             match default_code {
                 "attendance_submit_failed" => "attendance_submit_outcome_unknown",
                 "attendance_fix_failed" => "attendance_fix_outcome_unknown",
