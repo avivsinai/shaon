@@ -386,6 +386,15 @@ pub struct SubmitPreview {
 
 /// Fetch and parse the attendance calendar for a given month.
 pub async fn read_calendar(client: &mut HilanClient, month: Date) -> Result<MonthCalendar> {
+    read_calendar_with_fields(client, month)
+        .await
+        .map(|(calendar, _, _)| calendar)
+}
+
+async fn read_calendar_with_fields(
+    client: &mut HilanClient,
+    month: Date,
+) -> Result<(MonthCalendar, BTreeMap<String, String>, bool)> {
     let url = format!(
         "{}/Hilannetv2/Attendance/calendarpage.aspx?isOnSelf=true",
         client.base_url
@@ -411,6 +420,7 @@ pub async fn read_calendar(client: &mut HilanClient, month: Date) -> Result<Mont
     }
 
     let mut days = parse_calendar_html(&html, month)?;
+    let mut can_batch = true;
     // Check if the parsed days have actual attendance data (not just day numbers
     // from the mini calendar). The mini calendar returns 30 days with no types,
     // times, or errors — just blank CalendarDay entries.
@@ -431,15 +441,18 @@ pub async fn read_calendar(client: &mut HilanClient, month: Date) -> Result<Mont
         // it triggers an async postback. The delta response contains the full grid.
         match load_full_grid_async(client, &url, &fields, month).await {
             Ok(async_days) if !async_days.is_empty() => {
+                can_batch = false;
                 days = async_days;
             }
             Ok(_) => {
+                can_batch = false;
                 tracing::debug!(
                     "async postback returned no days, falling back to day-by-day probe"
                 );
                 days = probe_month_days(client, &url, &fields, month).await?;
             }
             Err(e) => {
+                can_batch = false;
                 if e.chain()
                     .any(|cause| cause.is::<crate::client::TwoFactorRequiredError>())
                 {
@@ -457,11 +470,15 @@ pub async fn read_calendar(client: &mut HilanClient, month: Date) -> Result<Mont
         employee_id
     );
 
-    Ok(MonthCalendar {
-        month,
-        employee_id,
-        days,
-    })
+    Ok((
+        MonthCalendar {
+            month,
+            employee_id,
+            days,
+        },
+        fields,
+        can_batch,
+    ))
 }
 
 async fn load_month_page(
@@ -755,6 +772,156 @@ async fn probe_month_days(
     }
 
     Ok(days)
+}
+
+pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Result<MonthCalendar> {
+    let (mut calendar, fields, can_batch) = read_calendar_with_fields(client, month).await?;
+    if !can_batch {
+        return Ok(calendar);
+    }
+    let selected_days: Vec<String> = calendar
+        .days
+        .iter()
+        .filter(|day| {
+            day.entry_time.is_some()
+                && day.exit_time.is_none()
+                && day.source == hr_core::AttendanceSource::UserReported
+        })
+        .map(|day| calendar_selected_day_value(day.date))
+        .collect();
+    if selected_days.is_empty() {
+        return Ok(calendar);
+    }
+
+    let url = format!(
+        "{}/Hilannetv2/Attendance/calendarpage.aspx?isOnSelf=true",
+        client.base_url
+    );
+    let selected = format!(",{}", selected_days.join(","));
+    let response = client
+        .post_aspx_async_event_write(
+            &url,
+            &fields,
+            &[
+                ("__calendarSelectedDays", selected.as_str()),
+                ("ctl00$mp$currentMonth", month_field_value(month).as_str()),
+                ("ctl00$mp$RefreshSelectedDays", "ימים נבחרים"),
+            ],
+            "ctl00$ms",
+            "ctl00$mp$upBtns|ctl00$mp$RefreshSelectedDays",
+            "",
+            "",
+            false,
+        )
+        .await?;
+    let entries = crate::client::parse_aspx_delta(&response);
+    let html = entries
+        .into_iter()
+        .filter(|((entry_type, _), content)| {
+            entry_type == "updatePanel" && content.contains("row_")
+        })
+        .map(|(_, content)| content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    merge_status_exits(&mut calendar, &html);
+    Ok(calendar)
+}
+
+fn merge_status_exits(calendar: &mut MonthCalendar, html: &str) {
+    let document = Html::parse_document(html);
+    let row_selector = Selector::parse("tr").expect("valid table row selector");
+    for day in calendar.days.iter_mut().filter(|day| {
+        day.entry_time.is_some()
+            && day.exit_time.is_none()
+            && day.source == hr_core::AttendanceSource::UserReported
+    }) {
+        let day_prefix = day_field_prefix(&calendar.employee_id, day.date);
+        let outer_prefix = format!("{}_row_", day_prefix.replace('$', "_"));
+        let expected_date = format!("{:02}/{:02}", day.date.day(), day.date.month());
+        let mut pairs = Vec::new();
+        let mut invalid = false;
+        for row in document.select(&row_selector) {
+            let Some(outer_index) = row
+                .value()
+                .attr("id")
+                .and_then(|id| id.strip_prefix(&outer_prefix))
+                .filter(|index| index.parse::<u32>().is_ok())
+            else {
+                continue;
+            };
+            let date_suffix = format!("cellOf_ReportDate_row_{outer_index}");
+            let date_cells = row
+                .children()
+                .filter_map(ElementRef::wrap)
+                .filter(|cell| {
+                    cell.value().name() == "td"
+                        && cell
+                            .value()
+                            .attr("id")
+                            .is_some_and(|id| id.ends_with(&date_suffix))
+                })
+                .collect::<Vec<_>>();
+            if date_cells.len() != 1 {
+                invalid = true;
+                continue;
+            }
+            if date_cells[0]
+                .value()
+                .attr("ov")
+                .is_none_or(|value| value.split_whitespace().next() != Some(&expected_date))
+            {
+                continue;
+            }
+            let entry_marker = format!("$cellOf_{FIELD_MANUAL_ENTRY}_row_{outer_index}_");
+            for input in row.select(&INPUT_SEL) {
+                let Some(name) = input.value().attr("name") else {
+                    invalid = true;
+                    continue;
+                };
+                let Some(start) = name.find(&entry_marker) else {
+                    continue;
+                };
+                let start = start + entry_marker.len();
+                let Some(report_index) = name[start..]
+                    .split('$')
+                    .next()
+                    .filter(|index| index.parse::<u32>().is_ok())
+                else {
+                    invalid = true;
+                    continue;
+                };
+                let report = format!("row_{outer_index}_{report_index}");
+                if name != calendar_row_field(&day_prefix, FIELD_MANUAL_ENTRY, &report) {
+                    invalid = true;
+                    continue;
+                }
+                let exit_name = calendar_row_field(&day_prefix, FIELD_MANUAL_EXIT, &report);
+                let exits = row
+                    .select(&INPUT_SEL)
+                    .filter(|input| input.value().attr("name") == Some(&exit_name))
+                    .collect::<Vec<_>>();
+                let entry = normalized_time(input.value().attr("value"));
+                match (entry, exits.as_slice()) {
+                    (Some(entry), [exit]) => {
+                        if let Some(exit) = normalized_time(exit.value().attr("value")) {
+                            pairs.push((entry, exit));
+                        } else {
+                            invalid = true;
+                        }
+                    }
+                    _ => invalid = true,
+                }
+            }
+        }
+        pairs.sort();
+        pairs.dedup();
+        if !invalid
+            && pairs.len() == 1
+            && normalized_time(day.entry_time.as_deref()) == Some(pairs[0].0.clone())
+        {
+            day.exit_time = Some(pairs[0].1.clone());
+        }
+    }
 }
 
 /// Parse the calendar HTML grid and extract day information.
@@ -3077,6 +3244,93 @@ mod tests {
         assert_eq!(day.source, hr_core::AttendanceSource::UserReported);
         assert!(day.is_reported());
         assert!(!day.has_error);
+    }
+
+    #[test]
+    fn status_exits_match_reversed_indexed_days_without_changing_entries() {
+        fn day(day: i8, entry: &str) -> CalendarDay {
+            CalendarDay {
+                date: Date::new(2026, 12, day).unwrap(),
+                day_name: String::new(),
+                has_error: false,
+                error_message: None,
+                entry_time: Some(entry.to_string()),
+                exit_time: None,
+                attendance_type: Some(LABEL_WORK_DAY.to_string()),
+                total_hours: Some("unchanged".to_string()),
+                source: hr_core::AttendanceSource::UserReported,
+            }
+        }
+        fn selected_day(day: i8, entry: &str, exit: &str) -> String {
+            format!(
+                r#"<table><tr id="ctl00_mp_RG_Days_460627_2026_12_row_{day}">
+                <td id="cellOf_ReportDate_row_{day}" ov="{day:02}/12 יום"></td><td><table>
+                <tr id="ctl00_mp_RG_Days_460627_2026_12_EmployeeReports_row_{day}_1">
+                <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualEntry_EmployeeReports_row_{day}_1$ManualEntry_EmployeeReports_row_{day}_1" value="{entry}" /></td>
+                <td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualExit_EmployeeReports_row_{day}_1$ManualExit_EmployeeReports_row_{day}_1" value="{exit}" /></td>
+                </tr></table></td></tr></table>"#
+            )
+        }
+        let mut calendar = MonthCalendar {
+            month: Date::new(2026, 12, 1).unwrap(),
+            employee_id: "460627".to_string(),
+            days: vec![day(1, "9:00"), day(2, "9:00"), day(3, "09:00")],
+        };
+        let html = format!(
+            "{}{}",
+            selected_day(2, "09:00:00", "18:00:00"),
+            selected_day(1, "09:00", "17:45")
+        );
+        merge_status_exits(&mut calendar, &html);
+        assert_eq!(calendar.days[0].entry_time.as_deref(), Some("9:00"));
+        assert_eq!(calendar.days[0].exit_time.as_deref(), Some("17:45"));
+        assert_eq!(calendar.days[0].total_hours.as_deref(), Some("unchanged"));
+        assert_eq!(calendar.days[1].exit_time.as_deref(), Some("18:00"));
+        assert_eq!(calendar.days[2].exit_time, None);
+
+        let mut ambiguous = MonthCalendar {
+            days: vec![day(1, "9:00")],
+            ..calendar
+        };
+        let html = format!(
+            "{}{}",
+            selected_day(1, "09:00", "17:45"),
+            selected_day(1, "09:00", "18:00")
+        );
+        merge_status_exits(&mut ambiguous, &html);
+        assert_eq!(ambiguous.days[0].exit_time, None);
+
+        let split = selected_day(1, "09:00", "18:00")
+            .replace(r#"value="18:00""#, r#"value="""#)
+            .replace("</tr></table></td></tr></table>", r#"</tr><tr><td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualExit_EmployeeReports_row_1_2$ManualExit_EmployeeReports_row_1_2" value="18:00" /></td></tr></table></td></tr></table>"#);
+        let mut split_calendar = MonthCalendar {
+            days: vec![day(1, "9:00")],
+            ..ambiguous
+        };
+        merge_status_exits(&mut split_calendar, &split);
+        assert_eq!(split_calendar.days[0].exit_time, None);
+
+        let duplicate_exit = selected_day(1, "09:00", "18:00").replace(
+            "</tr></table></td></tr></table>",
+            r#"</tr><tr><td><input name="ctl00$mp$RG_Days_460627_2026_12$cellOf_ManualExit_EmployeeReports_row_1_1$ManualExit_EmployeeReports_row_1_1" value="18:00" /></td></tr></table></td></tr></table>"#,
+        );
+        let mut duplicate_calendar = MonthCalendar {
+            days: vec![day(1, "9:00")],
+            ..split_calendar
+        };
+        merge_status_exits(&mut duplicate_calendar, &duplicate_exit);
+        assert_eq!(duplicate_calendar.days[0].exit_time, None);
+
+        let duplicate_date = selected_day(1, "09:00", "18:00").replace(
+            "</td><td><table>",
+            r#"</td><td id="cellOf_ReportDate_row_1" ov="01/12 יום"></td><td><table>"#,
+        );
+        let mut duplicate_date_calendar = MonthCalendar {
+            days: vec![day(1, "9:00")],
+            ..duplicate_calendar
+        };
+        merge_status_exits(&mut duplicate_date_calendar, &duplicate_date);
+        assert_eq!(duplicate_date_calendar.days[0].exit_time, None);
     }
 
     #[test]
