@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- Update `quinn-udp` to 0.5.16 to address a receive-loop denial-of-service advisory.
+
 ## [0.14.6] - 2026-12-13
 ### Fixed
 - Project reporting now accepts an empty calendar slot when Hilanet displays a default work type but has no saved attendance record.
