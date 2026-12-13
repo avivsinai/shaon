@@ -11,8 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Auto-fill stops after an unknown attendance save outcome and reports completed and failed days instead of attempting later dates.
 - Attendance writes reload the selected calendar row and confirm its saved entry, exit and project values; an unconfirmed save returns an error without retrying the write.
 
+## [0.14.0] - 2026-12-13
 ### Added
 - Optional `--project <code-or-name>` flag on attendance write commands (`attendance report today --in`, `day`, `range`, `auto-fill`, `resolve`) and matching `project` parameter on MCP attendance write tools, resolving projects via `HUtilService.asmx/GetProjects` for Hilanet tenants with project reporting.
+
 
 ## [0.13.0] - 2026-12-13
 ### Added
