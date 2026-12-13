@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-13
 ### Added
 - Optional `--project <code-or-name>` flag on attendance write commands (`attendance report today --in`, `day`, `range`, `auto-fill`, `resolve`) and matching `project` parameter on MCP attendance write tools, resolving projects via `HUtilService.asmx/GetProjects` for Hilanet tenants with project reporting.
+
 
 ## [0.13.0] - 2026-12-13
 ### Added
