@@ -402,6 +402,18 @@ fn classify_login_response(base_url: &str, login: LoginResponse) -> Result<Login
     Ok(LoginOutcome::Authenticated)
 }
 
+fn build_production_http_client(cookie_store: Arc<CookieStoreMutex>) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .cookie_provider(cookie_store)
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
+        .use_rustls_tls()
+        .https_only(true)
+        .build()
+        .context("build HTTP client")
+}
+
 impl HilanClient {
     pub fn new(config: Config) -> Result<Self> {
         // Load persisted cookies if available.
@@ -429,14 +441,7 @@ impl HilanClient {
         };
         let cookie_store = Arc::new(CookieStoreMutex::new(cookie_store));
 
-        let client = reqwest::Client::builder()
-            .cookie_provider(cookie_store.clone())
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(60))
-            .use_rustls_tls()
-            .build()
-            .context("build HTTP client")?;
+        let client = build_production_http_client(cookie_store.clone())?;
 
         // Validate subdomain to prevent URL manipulation via malicious config
         if !config
@@ -2128,6 +2133,17 @@ mod tests {
     use std::sync::Mutex;
 
     #[tokio::test]
+    async fn production_http_client_rejects_cleartext_hilan_urls() {
+        let cookie_store = Arc::new(CookieStoreMutex::new(cookie_store::CookieStore::default()));
+        let client = build_production_http_client(cookie_store).unwrap();
+        let error = client.get("http://127.0.0.1:9/").send().await.unwrap_err();
+        assert!(
+            error.is_builder(),
+            "expected local scheme rejection: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn status_reads_exit_times_with_one_batched_request() {
         let month_html = r#"<html><form id="aspnetForm">
             <input type="hidden" name="ctl00$mp$currentMonth" value="01/12/2026" />
@@ -2282,6 +2298,13 @@ mod tests {
         session_candidate: bool,
         config: Config,
     ) -> HilanClient {
+        let parsed = reqwest::Url::parse(&base_url).unwrap();
+        assert!(
+            parsed.scheme() == "https"
+                || (parsed.scheme() == "http"
+                    && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
+            "test Hilan base URL must use HTTPS or loopback HTTP"
+        );
         let cookie_store = Arc::new(CookieStoreMutex::new(cookie_store::CookieStore::default()));
         let client = reqwest::Client::builder()
             .cookie_provider(cookie_store.clone())
