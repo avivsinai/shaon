@@ -244,6 +244,8 @@ From a repo checkout, use `scripts/run.sh serve` instead of `shaon serve`.
 
 On Hilanet tenants with project reporting, `shaon_clock_in`, `shaon_fill`, `shaon_auto_fill`, and `shaon_resolve` accept an optional `project` code or name. When a project name is duplicated or autocomplete results are capped, pass the exact project ID; range operations preflight candidate days and pin a single canonical project ID before writing.
 
+An empty day can display a default work type. You can still specify the intended type and project when reporting that day. Shaon checks the calendar row and project picker before submitting.
+
 ## Safety
 
 - Treat attendance writes as human-attested actions under your identity.

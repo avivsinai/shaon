@@ -241,14 +241,17 @@ struct ParsedCalendarReportRow {
     entry_time: Option<String>,
     exit_time: Option<String>,
     project_id: Option<String>,
+    project_is_empty: bool,
+    time_cells_empty: bool,
     symbol_code: Option<String>,
     symbol_name: Option<String>,
     is_absence: bool,
     symbol_explicitly_selected: bool,
+    symbol_from_cell: bool,
     matches_target_scope: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 struct RowDataSymbol {
     #[serde(rename = "First")]
     first: Option<String>,
@@ -256,7 +259,7 @@ struct RowDataSymbol {
     second: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 struct RowDataEntry {
     #[serde(rename = "ID")]
     id: String,
@@ -2673,6 +2676,26 @@ fn pair_calendar_reports(
     }
 
     let data_rows = parse_row_data_entries(html, date)?;
+    // A new slot can display a default via td[ov] even though Hilan has
+    // no saved symbol. Never turn that default into a report or a save receipt.
+    if let ([dom], [data]) = (dom_rows.as_slice(), data_rows.as_slice()) {
+        if data.id == EMPTY_OBJECT_ID
+            && data.symbol.is_none()
+            && !data.is_range
+            && row_data_report_date_to_iso_utc(data).is_some()
+            && dom.matches_target_scope
+            && extract_request_row_name(&dom.row_name) == "row_0_0"
+            && dom.symbol_from_cell
+            && !dom.is_absence
+            && dom.entry_time.as_deref() == Some("")
+            && dom.exit_time.as_deref() == Some("")
+            && dom.time_cells_empty
+            && dom.project_is_empty
+        {
+            return Ok((Vec::new(), true));
+        }
+    }
+
     let dom_count = dom_rows.len();
     let mut used = vec![false; data_rows.len()];
     let mut reports = Vec::with_capacity(dom_count);
@@ -2816,8 +2839,7 @@ fn parse_calendar_report_rows_from_dom(
         let symbol_name = selected
             .as_ref()
             .map(|option| option.text().collect::<String>().trim().to_string());
-        // Only the read-back uses these values. A missing control is not
-        // proof that Hilan cleared it. The display text is not a project ID.
+        // A missing time control is not proof that Hilan cleared it.
         let prefix = day_field_prefix(employee_id, date);
         let row_name = format!("row_{suffix}");
         let unique_input = |name: String| {
@@ -2828,24 +2850,50 @@ fn parse_calendar_report_rows_from_dom(
             controls.next().is_none().then_some(input)
         };
         let time_value = |field: &str| {
-            let input = unique_input(calendar_row_field(&prefix, field, &row_name))?;
+            let Some(input) = unique_input(calendar_row_field(&prefix, field, &row_name)) else {
+                return (None, false);
+            };
+            // Readback prefers the input, including an explicit clear. An empty
+            // slot also needs independent evidence from the enclosing cell.
             let cell = input.parent().and_then(ElementRef::wrap);
-            input
+            let value = input
                 .value()
                 .attr("value")
                 .or_else(|| cell?.value().attr("ov"))
-                .map(|value| value.trim().to_owned())
+                .map(|value| value.trim().to_owned());
+            let cell_empty = input
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .find(|element| element.value().name() == "td")
+                .is_some_and(|cell| {
+                    cell.value().attr("ov").is_none_or(|v| v.trim().is_empty())
+                        && cell_visible_text(&cell).is_empty()
+                });
+            (value, cell_empty)
         };
-        let entry_time = time_value(FIELD_MANUAL_ENTRY);
-        let exit_time = time_value(FIELD_MANUAL_EXIT);
-        let project_id = unique_input(format!(
-            "{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00$value"
-        ))
-        .filter(|input| input.value().attr("type") == Some("hidden"))
-        .and_then(|input| input.value().attr("value"))
-        .and_then(|value| value.split('|').next())
-        .filter(|id| !id.trim().is_empty())
-        .map(ToString::to_string);
+        let (entry_time, entry_cell_empty) = time_value(FIELD_MANUAL_ENTRY);
+        let (exit_time, exit_cell_empty) = time_value(FIELD_MANUAL_EXIT);
+        // Hilanet creates the hidden project field on demand. Only absence
+        // or a single blank hidden input proves the slot has no project.
+        let project_name = format!("{prefix}$cellOf_{FIELD_PROJECT}_{row_name}$ctl00$value");
+        let mut controls = row
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|element| element.value().attr("name") == Some(&project_name));
+        let project_value = match (controls.next(), controls.next()) {
+            (None, None) => Some(""),
+            (Some(input), None)
+                if input.value().name() == "input"
+                    && input.value().attr("type") == Some("hidden") =>
+            {
+                input.value().attr("value")
+            }
+            _ => None,
+        };
+        let project_id = project_value
+            .and_then(|value| value.split('|').next())
+            .filter(|id| !id.trim().is_empty())
+            .map(ToString::to_string);
         let is_absence = selected.as_ref().and_then(|option| {
             option
                 .value()
@@ -2858,10 +2906,17 @@ fn parse_calendar_report_rows_from_dom(
             entry_time,
             exit_time,
             project_id,
+            time_cells_empty: entry_cell_empty && exit_cell_empty,
+            project_is_empty: project_value.is_some_and(|value| value.trim().is_empty()),
             symbol_code,
             symbol_name,
             is_absence,
             symbol_explicitly_selected,
+            symbol_from_cell: explicit_selected.is_some_and(|option| {
+                option.value().attr("selected").is_none()
+                    && select.value().attr("name")
+                        == Some(calendar_row_field(&prefix, FIELD_SYMBOL, &row_name).as_str())
+            }),
             matches_target_scope: row_id.contains(&expected_row_prefix),
         });
     }
@@ -2881,15 +2936,15 @@ fn parse_row_data_entries(html: &str, date: Date) -> Result<Vec<RowDataEntry>> {
     })?;
     let rows: Vec<RowDataEntry> = serde_json::from_str(&decoded)
         .with_context(|| format!("parse RowData array for {}", date.strftime("%Y-%m-%d")))?;
-    let mut unique = Vec::new();
+    let mut unique: Vec<RowDataEntry> = Vec::new();
     for row in rows {
         if row.is_report_deleted {
             continue;
         }
-        if unique
-            .iter()
-            .any(|existing: &RowDataEntry| existing.id == row.id)
-        {
+        if let Some(existing) = unique.iter().find(|existing| existing.id == row.id) {
+            if row.id == EMPTY_OBJECT_ID && existing != &row {
+                bail!("conflicting empty calendar slots for {date}");
+            }
             continue;
         }
         unique.push(row);
@@ -3834,6 +3889,100 @@ mod tests {
             verify(&missing_exit, "work-day", &submit).is_err(),
             "a missing exit control cannot confirm a clear"
         );
+    }
+
+    #[test]
+    fn default_symbol_on_empty_slot_is_not_a_saved_report() {
+        let date = Date::new(2026, 4, 10).unwrap();
+        let prefix = day_field_prefix("460627", date);
+        let symbol = calendar_row_field(&prefix, FIELD_SYMBOL, "row_0_0");
+        let entry = calendar_row_field(&prefix, FIELD_MANUAL_ENTRY, "row_0_0");
+        let exit = calendar_row_field(&prefix, FIELD_MANUAL_EXIT, "row_0_0");
+        let grid = format!(
+            r#"<table><tr id="ctl00_mp_RG_Days_460627_2026_04_EmployeeReports_row_0_0">
+                <td ov="120"><select name="{symbol}"><option value="120">home</option></select></td>
+                <td><input name="{entry}" value=""></td>
+                <td><input name="{exit}" value=""></td>
+                <td><input name="{prefix}$cellOf_{FIELD_PROJECT}_row_0_0$ctl00"></td>
+            </tr></table>"#
+        );
+        let empty = serde_json::json!({
+            "ID": EMPTY_OBJECT_ID, "IsRange": false, "EmployeeId": 27,
+            "ReportDate": "/Date(1775768400000)/", "IsReportDeleted": false, "Symbol": null
+        });
+        let page = |grid: &str, rows: serde_json::Value| {
+            let data = serde_json::to_string(&rows.to_string()).unwrap();
+            format!(r#"{grid}<script>{{"RowData":{data},"RowDate":"2026-4-10"}}</script>"#)
+        };
+        let html = page(&grid, serde_json::json!([empty, empty]));
+        let parse =
+            |html: &str| parse_calendar_existing_reports_checked(html, "460627", date).unwrap();
+        let (reports, verified) = parse(&html);
+        assert!(verified);
+        assert!(reports.is_empty());
+        assert!(parse_saved_grid_values(&html, "460627", date, "row_0_0").is_err());
+
+        for field in [&entry, &exit] {
+            let grid_with_time = grid.replace(
+                &format!(r#"<td><input name="{field}""#),
+                &format!(r#"<td ov="09:00"><input name="{field}""#),
+            );
+            let with_cell_time = page(&grid_with_time, serde_json::json!([empty]));
+            assert!(!parse(&with_cell_time).1, "recorded cell time in {field}");
+            let visible_time = with_cell_time.replace(r#"<td ov="09:00">"#, "<td>09:00");
+            assert!(!parse(&visible_time).1);
+
+            let mut saved = empty.clone();
+            saved["ID"] = serde_json::json!("saved");
+            saved["Symbol"] = serde_json::json!({"First": "120"});
+            let saved_html = page(&grid_with_time, serde_json::json!([saved]));
+            let (row, _) = parse_saved_grid_values(&saved_html, "460627", date, "row_0_0").unwrap();
+            assert_eq!(row.entry_time.as_deref(), Some(""));
+            assert_eq!(row.exit_time.as_deref(), Some(""));
+        }
+
+        let name = format!("{prefix}$cellOf_{FIELD_PROJECT}_row_0_0$ctl00$value");
+        let with_project =
+            |controls: &str| html.replace("</tr>", &format!("<td>{controls}</td></tr>"));
+        let blank = format!(r#"<input type="hidden" name="{name}" value="">"#);
+        let saved = format!(r#"<input type="hidden" name="{name}" value="1001|alpha">"#);
+        assert!(parse(&with_project(&blank)).1);
+        for controls in [
+            format!("{blank}{saved}"),
+            format!("{blank}{blank}"),
+            saved,
+            format!(r#"<input type="text" name="{name}" value="">"#),
+            format!(r#"<input type="hidden" name="{name}">"#),
+            format!(r#"<input type="hidden" name="{name}" value="|alpha">"#),
+            format!(r#"<textarea name="{name}"></textarea>"#),
+        ] {
+            assert!(!parse(&with_project(&controls)).1, "{controls}");
+        }
+
+        for invalid in [
+            html.replace(EMPTY_OBJECT_ID, "existing"),
+            html.replace(r#"ov="120""#, ""),
+            html.replace(r#"value="""#, r#"value="09:00""#),
+            html.replace(&entry, "missing"),
+            html.replace(&symbol, "wrong-control"),
+            html.replace("<option ", "<option selected "),
+            html.replace("<option ", r#"<option isabsencesymbol="true" "#),
+            html.replace("row_0_0", "row_0_1"),
+            html.replace("460627", "999999"),
+            format!("{grid}{html}"),
+        ] {
+            assert!(!parse(&invalid).1);
+        }
+        let mut conflicting = empty.clone();
+        conflicting["Symbol"] = serde_json::json!({"First": "481"});
+        let conflicting_html = page(&grid, serde_json::json!([empty, conflicting]));
+        assert!(
+            parse_calendar_existing_reports_checked(&conflicting_html, "460627", date).is_err()
+        );
+
+        let mut existing = empty.clone();
+        existing["ID"] = serde_json::json!("existing");
+        assert!(!parse(&page(&grid, serde_json::json!([empty, existing]))).1);
     }
 
     #[test]

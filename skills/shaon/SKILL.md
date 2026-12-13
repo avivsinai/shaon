@@ -50,6 +50,10 @@ Use `shaon attendance report range --help` before a range correction; resolve
 weekends, holidays, leave, and partial days instead of assuming identical work
 hours for every date.
 
+An empty calendar slot may display a default work type. Use the user's
+confirmed type and project for the preview. A default alone does not
+establish that attendance was saved.
+
 Range reports and auto-fill skip Friday and Saturday unless explicitly
 overridden. Auto-fill is capped at 10 days by default; use its help before
 changing that limit.
