@@ -18,6 +18,10 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --no-self-update
       - run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
       - run: cargo +nightly fuzz run --dev --sanitizer none calendar -- -max_total_time=60 -max_len=128
+      - run: cargo +nightly fuzz run --dev --sanitizer none aspx_delta -- -max_total_time=60 -max_len=16384
+      - run: cargo +nightly fuzz run --dev --sanitizer none calendar_html -- -max_total_time=60 -max_len=4096
+      - run: cargo +nightly fuzz run --dev --sanitizer none row_data -- -max_total_time=60 -max_len=16384
+      - run: cargo +nightly fuzz run --dev --sanitizer none saved_grid -- -max_total_time=60 -max_len=16384
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
