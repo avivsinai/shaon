@@ -597,6 +597,9 @@ enum Commands {
     /// Authenticate with Hilan and store verified credentials
     Auth(AuthArgs),
 
+    /// Delete this account's credentials from the OS keychain
+    Logout,
+
     /// Attendance reads and writes
     Attendance {
         #[command(subcommand)]
@@ -668,6 +671,7 @@ pub async fn run() -> Result<()> {
 
     let result = match cli.command {
         Commands::Auth(args) => run_auth(config, json, args).await,
+        Commands::Logout => run_logout(config, json),
         Commands::Attendance { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
             run_attendance_command(command, client, &subdomain, json).await
@@ -756,6 +760,18 @@ fn build_log_filter(verbose: bool, quiet: bool) -> tracing_subscriber::EnvFilter
     tracing_subscriber::EnvFilter::new(format!(
         "{base},cookie_store=warn,reqwest_cookie_store=warn,hyper=warn,hyper_util=warn,h2=warn"
     ))
+}
+
+fn run_logout(config: Config, json: bool) -> Result<()> {
+    let deleted = config.delete_stored_credentials()?;
+    if json {
+        print_json(&serde_json::json!({"status": "ok", "deleted": deleted}))?;
+    } else if deleted {
+        println!("Deleted stored credentials for the configured account.");
+    } else {
+        println!("No stored credentials found for the configured account.");
+    }
+    Ok(())
 }
 
 async fn run_auth(config: Config, json: bool, args: AuthArgs) -> Result<()> {

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Added
+- Add `shaon logout` to delete the configured account's stored Keychain credentials.
+
+### Fixed
+- Isolate development builds in the `shaon-cli-dev` Keychain service so rebuilds do not prompt for the release credentials.
 
 ## [0.14.8] - 2026-12-13
 ### Security
