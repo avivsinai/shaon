@@ -75,7 +75,7 @@ jobs:
         if: steps.skild_auth.outputs.available == 'true'
         run: |
           npm ci --prefix .workflow-tools/.github/skild --ignore-scripts
-          echo "$GITHUB_WORKSPACE/.workflow-tools/.github/skild/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "SKILD_BIN=$GITHUB_WORKSPACE/.workflow-tools/.github/skild/node_modules/.bin/skild" >> "$GITHUB_ENV"
 
       - name: Configure skild auth
         if: steps.skild_auth.outputs.available == 'true'
@@ -120,7 +120,7 @@ jobs:
               ALIAS_ARGS=(--alias "$SKILL")
             fi
 
-            if OUTPUT=$(npx --no-install skild publish \
+            if OUTPUT=$("$SKILD_BIN" publish \
               --dir "$dir" \
               "${ALIAS_ARGS[@]}" \
               --skill-version "$VERSION" 2>&1); then
@@ -132,7 +132,7 @@ jobs:
             elif echo "$OUTPUT" | grep -q "Alias already in use"; then
               echo "$OUTPUT"
               echo "⚠ Alias '$SKILL' taken — retrying without alias..."
-              if OUTPUT2=$(npx --no-install skild publish \
+              if OUTPUT2=$("$SKILD_BIN" publish \
                 --dir "$dir" \
                 --skill-version "$VERSION" 2>&1); then
                 echo "$OUTPUT2"
