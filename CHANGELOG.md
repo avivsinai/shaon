@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.9] - 2026-12-14
+### Added
+- Add `shaon logout` to delete the configured account's stored Keychain credentials.
+
+### Fixed
+- Isolate development builds in the `shaon-cli-dev` Keychain service so rebuilds do not prompt for the release credentials.
+
+
 ## [0.14.8] - 2026-12-13
 ### Security
 - Require HTTPS for Hilan requests and redirects. Test-only injected base URLs remain limited to loopback HTTP.
