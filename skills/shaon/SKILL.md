@@ -1,6 +1,6 @@
 ---
 name: shaon
-version: 0.14.9
+version: 0.14.10
 description: Manage personal Hilan attendance, corrections, payslips, and salary data through shaon.
 ---
 
