@@ -1854,13 +1854,17 @@ fn calendar_submit_target<'a>(
 ) -> Result<(&'a str, &'a str)> {
     // Preserve the existing row selection unchanged when `--project` is absent.
     if submit.project.is_none() {
-        let object_id = context
+        return Ok(context
             .reports
             .iter()
             .find(|report| report.object_id != EMPTY_OBJECT_ID)
-            .map(|report| report.object_id.as_str())
-            .unwrap_or(EMPTY_OBJECT_ID);
-        return Ok((object_id, "row_0_0"));
+            .map(|report| {
+                (
+                    report.object_id.as_str(),
+                    extract_request_row_name(&report.row_name),
+                )
+            })
+            .unwrap_or((EMPTY_OBJECT_ID, "row_0_0")));
     }
 
     if !context.reports_verified {
@@ -3760,7 +3764,7 @@ mod tests {
     }
 
     #[test]
-    fn calendar_submit_target_preserves_legacy_selection_without_project_and_requires_uniqueness_with_project(
+    fn calendar_submit_target_preserves_existing_row_without_project_and_requires_uniqueness_with_project(
     ) {
         let date = Date::new(2026, 4, 10).unwrap();
         let make_report = |id: &str, row: &str, sym: &str| CalendarExistingReport {
@@ -3778,8 +3782,8 @@ mod tests {
             employee_id: "460627".to_string(),
             fields: BTreeMap::new(),
             reports: vec![
-                make_report("obj-1", "row_0_0", "120"),
-                make_report("obj-2", "row_0_1", "120"),
+                make_report("obj-1", "row_0_1", "120"),
+                make_report("obj-2", "row_0_0", "120"),
             ],
             picker_rows: std::collections::BTreeSet::from([
                 "row_0_0".to_string(),
@@ -3802,10 +3806,10 @@ mod tests {
             default_work_day: false,
         };
 
-        // Without --project: preserves existing first-populated-row behavior
+        // Without --project: preserves the first populated row
         assert_eq!(
             calendar_submit_target(&multi_same_type, &submit).unwrap(),
-            ("obj-1", "row_0_0")
+            ("obj-1", "row_0_1")
         );
 
         // With --project and multiple same-type rows: rejects as ambiguous
