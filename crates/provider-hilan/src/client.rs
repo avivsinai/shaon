@@ -1897,14 +1897,23 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("create output directory {}", parent.display()))?;
     }
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("open {} for writing", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 600 {}", path.display()))?;
     }
-    Ok(())
+    std::io::Write::write_all(&mut file, bytes).with_context(|| format!("write {}", path.display()))
 }
 
 fn contains_salary_rows(html: &str) -> Result<bool> {
@@ -2266,6 +2275,55 @@ mod tests {
             client.resolve_payslip_path(month, None).unwrap(),
             Path::new("April-2026 (04/01/26).pdf"),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_is_owner_only_before_replacement_bytes_are_written() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Barrier,
+        };
+
+        let home = test_home_dir("private-file-replacement-permissions");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("payroll.pdf");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let replacement = vec![b'x'; 64 * 1024 * 1024];
+        let barrier = Arc::new(Barrier::new(2));
+        let finished = Arc::new(AtomicBool::new(false));
+        let exposed_mode = std::thread::scope(|scope| {
+            let observer = {
+                let path = &path;
+                let barrier = barrier.clone();
+                let finished = finished.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    while !finished.load(Ordering::Relaxed) {
+                        let metadata = std::fs::metadata(path).unwrap();
+                        if metadata.len() > 0 && metadata.len() != 3 {
+                            let mode = metadata.permissions().mode() & 0o777;
+                            if mode != 0o600 {
+                                return Some(mode);
+                            }
+                        }
+                    }
+                    None
+                })
+            };
+            barrier.wait();
+            write_private_file(&path, &replacement).unwrap();
+            finished.store(true, Ordering::Relaxed);
+            observer.join().unwrap()
+        });
+
+        assert_eq!(
+            exposed_mode, None,
+            "replacement bytes must never be observable with the old file permissions"
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     fn test_home_dir(name: &str) -> PathBuf {

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- Payslip and Form 106 downloads now restrict replacement files to the owner before writing sensitive contents.
 
 ## [0.14.10] - 2026-12-14
 ### Changed
