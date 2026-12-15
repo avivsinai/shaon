@@ -2281,47 +2281,48 @@ mod tests {
     #[test]
     fn private_file_is_owner_only_before_replacement_bytes_are_written() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Barrier,
-        };
 
+        // FIFO (named pipe) contract: an opening writer blocks until a reader
+        // opens the pipe, and the writer blocks inside `write_all` until the
+        // reader drains the buffer. The reader therefore observes the file's
+        // permission bits at the moment the fix opens it with `mode(0o600)` —
+        // a deterministic observation, no polling or timing race.
         let home = test_home_dir("private-file-replacement-permissions");
         std::fs::create_dir_all(&home).unwrap();
-        let path = home.join("payroll.pdf");
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let replacement = vec![b'x'; 64 * 1024 * 1024];
-        let barrier = Arc::new(Barrier::new(2));
-        let finished = Arc::new(AtomicBool::new(false));
-        let exposed_mode = std::thread::scope(|scope| {
+        let path = home.join("payroll.fifo");
+        #[allow(unsafe_code)] // libc::mkfifo has no safe wrapper in std
+        unsafe {
+            assert_eq!(
+                libc::mkfifo(
+                    std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                        .unwrap()
+                        .as_ptr(),
+                    0o644
+                ),
+                0,
+                "mkfifo failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let reader_mode = std::thread::scope(|scope| {
             let observer = {
-                let path = &path;
-                let barrier = barrier.clone();
-                let finished = finished.clone();
+                let path = path.clone();
                 scope.spawn(move || {
-                    barrier.wait();
-                    while !finished.load(Ordering::Relaxed) {
-                        let metadata = std::fs::metadata(path).unwrap();
-                        if metadata.len() > 0 && metadata.len() != 3 {
-                            let mode = metadata.permissions().mode() & 0o777;
-                            if mode != 0o600 {
-                                return Some(mode);
-                            }
-                        }
-                    }
-                    None
+                    let mut file = std::fs::File::open(&path).unwrap();
+                    let mut first_byte = [0u8; 1];
+                    file.read_exact(&mut first_byte).unwrap();
+                    let metadata = std::fs::metadata(&path).unwrap();
+                    metadata.permissions().mode() & 0o777
                 })
             };
-            barrier.wait();
-            write_private_file(&path, &replacement).unwrap();
-            finished.store(true, Ordering::Relaxed);
+            write_private_file(&path, b"replacement").unwrap();
             observer.join().unwrap()
         });
 
         assert_eq!(
-            exposed_mode, None,
-            "replacement bytes must never be observable with the old file permissions"
+            reader_mode, 0o600,
+            "replacement bytes must only be written after the file is owner-only"
         );
         std::fs::remove_dir_all(home).unwrap();
     }
