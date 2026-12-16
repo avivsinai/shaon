@@ -6,9 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.14.11] - 2026-12-16
 ### Fixed
 - Clocking out now updates the existing clock-in calendar row instead of targeting a different row.
 - Payslip and Form 106 downloads now restrict replacement files to the owner before writing sensitive contents.
+
 
 ## [0.14.10] - 2026-12-14
 ### Changed
