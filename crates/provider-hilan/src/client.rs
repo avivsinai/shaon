@@ -2282,11 +2282,9 @@ mod tests {
     fn private_file_is_owner_only_before_replacement_bytes_are_written() {
         use std::os::unix::fs::PermissionsExt;
 
-        // FIFO (named pipe) contract: an opening writer blocks until a reader
-        // opens the pipe, and the writer blocks inside `write_all` until the
-        // reader drains the buffer. The reader therefore observes the file's
-        // permission bits at the moment the fix opens it with `mode(0o600)` —
-        // a deterministic observation, no polling or timing race.
+        // The payload is larger than any pipe buffer, so `write_private_file`
+        // is still blocked in its write when the reader, after one byte, reads
+        // the permission bits. A chmod after the write cannot hide the bug.
         let home = test_home_dir("private-file-replacement-permissions");
         std::fs::create_dir_all(&home).unwrap();
         let path = home.join("payroll.fifo");
@@ -2312,11 +2310,12 @@ mod tests {
                     let mut file = std::fs::File::open(&path).unwrap();
                     let mut first_byte = [0u8; 1];
                     file.read_exact(&mut first_byte).unwrap();
-                    let metadata = std::fs::metadata(&path).unwrap();
-                    metadata.permissions().mode() & 0o777
+                    let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+                    std::io::copy(&mut file, &mut std::io::sink()).unwrap();
+                    mode
                 })
             };
-            write_private_file(&path, b"replacement").unwrap();
+            write_private_file(&path, &vec![0u8; 1024 * 1024]).unwrap();
             observer.join().unwrap()
         });
 
