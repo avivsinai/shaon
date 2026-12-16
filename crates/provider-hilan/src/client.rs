@@ -1897,14 +1897,23 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("create output directory {}", parent.display()))?;
     }
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("open {} for writing", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 600 {}", path.display()))?;
     }
-    Ok(())
+    std::io::Write::write_all(&mut file, bytes).with_context(|| format!("write {}", path.display()))
 }
 
 fn contains_salary_rows(html: &str) -> Result<bool> {
@@ -2266,6 +2275,55 @@ mod tests {
             client.resolve_payslip_path(month, None).unwrap(),
             Path::new("April-2026 (04/01/26).pdf"),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_is_owner_only_before_replacement_bytes_are_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The payload is larger than any pipe buffer, so `write_private_file`
+        // is still blocked in its write when the reader, after one byte, reads
+        // the permission bits. A chmod after the write cannot hide the bug.
+        let home = test_home_dir("private-file-replacement-permissions");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("payroll.fifo");
+        #[allow(unsafe_code)] // libc::mkfifo has no safe wrapper in std
+        unsafe {
+            assert_eq!(
+                libc::mkfifo(
+                    std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                        .unwrap()
+                        .as_ptr(),
+                    0o644
+                ),
+                0,
+                "mkfifo failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let reader_mode = std::thread::scope(|scope| {
+            let observer = {
+                let path = path.clone();
+                scope.spawn(move || {
+                    let mut file = std::fs::File::open(&path).unwrap();
+                    let mut first_byte = [0u8; 1];
+                    file.read_exact(&mut first_byte).unwrap();
+                    let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+                    std::io::copy(&mut file, &mut std::io::sink()).unwrap();
+                    mode
+                })
+            };
+            write_private_file(&path, &vec![0u8; 1024 * 1024]).unwrap();
+            observer.join().unwrap()
+        });
+
+        assert_eq!(
+            reader_mode, 0o600,
+            "replacement bytes must only be written after the file is owner-only"
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     fn test_home_dir(name: &str) -> PathBuf {

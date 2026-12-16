@@ -27,6 +27,7 @@ cookie_store = "0.21"
 hkdf = "0.12"
 jiff = { version = "1.0", features = ["serde"] }
 keyring = { version = "3", features = ["apple-native", "linux-native", "windows-native"] }
+libc = "0.2"
 lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
 predicates = "3"
 rand = "0.8"
