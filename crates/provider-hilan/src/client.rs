@@ -3713,6 +3713,79 @@ mod tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn calendar_clock_out_posts_to_the_existing_clock_in_row() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("calendar-clock-out-existing-row");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 23).unwrap();
+        let employee_id = "460627";
+        let employee_short_id = 27;
+        let existing_object_id = "99f11d83-95d6-441c-885c-5515defd0310";
+        let saved = saved_calendar_html(employee_id, date, employee_short_id, None)
+            .replace("EmployeeReports_row_0_0", "EmployeeReports_row_0_1")
+            .replace("existing-work-day", existing_object_id);
+        let clocked_in = saved.replacen(r#"value="18:00""#, "", 1);
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &clocked_in)]),
+            http_response(
+                &bootstrap_response(employee_id, employee_short_id),
+                "application/json",
+            ),
+            async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &saved)]),
+        ]);
+        let client = build_test_client(base_url, true);
+        let mut provider = HilanProvider::from_client(client);
+        let result = provider
+            .submit_day(
+                &AttendanceChange {
+                    date,
+                    attendance_type_code: None,
+                    use_default_attendance_type: false,
+                    entry_time: None,
+                    exit_time: Some("18:00".to_string()),
+                    comment: None,
+                    project: None,
+                    project_exact_id: false,
+                    clear_entry: false,
+                    clear_exit: false,
+                    clear_comment: false,
+                },
+                WriteMode::Execute,
+            )
+            .await;
+
+        let requests = recorded.lock().unwrap();
+        let save_body = parse_form_body(&requests[3].body);
+        let dirty_json = save_body
+            .get("ctl00_mp_RG_Days_460627_2026_04_reportsGrid_data")
+            .expect("reportsGrid_data dirty fields");
+        let dirty_rows: serde_json::Value =
+            serde_json::from_str(dirty_json).expect("parse dirty fields json");
+        assert_eq!(
+            dirty_rows[0]["RequestRowName"],
+            serde_json::json!("row_0_1"),
+            "clock-out must target the existing clock-in row, not a new row"
+        );
+        assert_eq!(
+            save_body
+                .get("ctl00$mp$RG_Days_460627_2026_04$cellOf_ManualExit_EmployeeReports_row_0_1$ManualExit_EmployeeReports_row_0_1")
+                .map(String::as_str),
+            Some("18:00"),
+            "clock-out must write its exit time into the existing clock-in row"
+        );
+        drop(requests);
+        result.expect("clock-out must save and verify the existing clock-in row");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn error_wizard_then_calendar_fix_deletes_conflict_before_submit() {
         let _env_guard = crate::config::test_env_lock().lock().unwrap();
         let home = test_home_dir("fix-wfh-delete-conflict");
