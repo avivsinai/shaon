@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "hr-core"
-version = "0.14.10"
+version = "0.14.11"
 dependencies = [
  "async-trait",
  "jiff",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "provider-hilan"
-version = "0.14.10"
+version = "0.14.11"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "shaon"
-version = "0.14.10"
+version = "0.14.11"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "shaon-cli"
-version = "0.14.10"
+version = "0.14.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "shaon-mcp"
-version = "0.14.10"
+version = "0.14.11"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
