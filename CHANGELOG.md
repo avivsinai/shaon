@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Changed
+- Declare Rust 1.89.0 as the minimum supported version, required by the locked dependencies.
 
 ## [0.14.11] - 2026-12-16
 ### Fixed
