@@ -2,6 +2,12 @@ version: 2
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
+    # Work around dependabot/dependabot-core#17352: the grouped updater
+    # shadows the root manifest with a duplicate ../Cargo.toml alias.
+    # GitHub rejects patterns containing '..'; '.?' matches only that alias.
+    # Remove after the upstream regression is fixed.
+    exclude-paths:
+      - ".?/Cargo.toml"
     schedule:
       interval: "weekly"
     groups:
