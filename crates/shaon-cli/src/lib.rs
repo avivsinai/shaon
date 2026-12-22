@@ -1938,7 +1938,7 @@ fn format_number(value: u64) -> String {
     let mut out = String::with_capacity(len + len / 3);
 
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx) % 3 == 0 {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
