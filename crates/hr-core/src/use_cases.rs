@@ -692,13 +692,15 @@ pub async fn auto_fill<P: AttendanceProvider>(
                 )
             })
             .collect();
+        let saved: Vec<&str> = completed_days.iter().map(|day| day.date.as_str()).collect();
         return Err(ProviderError::new(
             "auto_fill_days_failed",
             format!(
-                "{} of {candidate_count} day(s) were not saved: {}. The other {} day(s) were saved.",
+                "{} of {candidate_count} day(s) were not saved: {}. Saved {} day(s): [{}].",
                 failed_days.len(),
                 failures.join(", "),
-                completed_days.len(),
+                saved.len(),
+                saved.join(", "),
             ),
         )
         .with_details(serde_json::json!({

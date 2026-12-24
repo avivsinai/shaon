@@ -2874,6 +2874,7 @@ mod tests {
         assert!(err
             .message
             .contains("2026-11-02 Mon (attendance_submit_failed"));
+        assert!(err.message.contains("Saved 1 day(s): [2026-11-26 Thu]"));
         let details = err.details.expect("progress");
         assert_eq!(details["failed_days"][0]["date"], "2026-11-02 Mon");
         assert_eq!(details["completed_days"][0]["date"], "2026-11-26 Thu");
