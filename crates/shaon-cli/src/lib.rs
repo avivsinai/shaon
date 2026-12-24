@@ -38,6 +38,7 @@ struct OverviewResponse {
     error_days: Vec<ErrorDay>,
     missing_days: Vec<MissingDay>,
     suggested_actions: Vec<SuggestedAction>,
+    warnings: Vec<ProviderError>,
 }
 
 #[derive(Serialize)]
@@ -97,6 +98,7 @@ struct ErrorsResponse {
     employee_id: String,
     error_count: usize,
     errors: Vec<ErrorDay>,
+    warnings: Vec<ProviderError>,
 }
 
 #[derive(Serialize)]
@@ -695,7 +697,7 @@ pub async fn run() -> Result<()> {
 
     if let Err(err) = result {
         if json {
-            if let Some(envelope) = two_factor_json_error(&err) {
+            if let Some(envelope) = json_error(&err) {
                 let _ = print_json(&envelope);
                 std::process::exit(1);
             }
@@ -706,51 +708,26 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-fn two_factor_json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
-    if let Some(provider_err) = err
-        .chain()
-        .find_map(|cause| {
-            cause.downcast_ref::<ProviderError>().or_else(|| {
-                cause
-                    .downcast_ref::<RenderedProviderError>()
-                    .map(|rendered| &rendered.provider_error)
+/// The JSON envelope for a typed failure; `None` for a plain error, such as a bad argument.
+fn json_error(err: &anyhow::Error) -> Option<serde_json::Value> {
+    let provider_error = err.chain().find_map(|cause| {
+        cause.downcast_ref::<ProviderError>().cloned().or_else(|| {
+            cause
+                .downcast_ref::<RenderedProviderError>()
+                .map(|rendered| rendered.provider_error.clone())
+        })
+    });
+    let error = provider_error.or_else(|| {
+        err.chain()
+            .find_map(|cause| cause.downcast_ref::<TwoFactorRequiredError>())
+            .map(|two_factor| {
+                HilanProvider::map_error(
+                    "two_factor_required",
+                    anyhow::Error::new(two_factor.clone()),
+                )
             })
-        })
-        .filter(|e| {
-            e.code == "two_factor_required"
-                || e.details
-                    .as_ref()
-                    .and_then(|d| d.get("two_factor_required"))
-                    .is_some()
-        })
-    {
-        return Some(serde_json::json!({
-            "error": {
-                "code": provider_err.code,
-                "message": provider_err.message,
-                "retryable": provider_err.retryable,
-                "details": provider_err.details,
-            }
-        }));
-    }
-    if let Some(two_factor) = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<TwoFactorRequiredError>())
-    {
-        let mapped = HilanProvider::map_error(
-            "two_factor_required",
-            anyhow::Error::new(two_factor.clone()),
-        );
-        return Some(serde_json::json!({
-            "error": {
-                "code": mapped.code,
-                "message": mapped.message,
-                "retryable": mapped.retryable,
-                "details": mapped.details,
-            }
-        }));
-    }
-    None
+    })?;
+    Some(serde_json::json!({ "error": error }))
 }
 
 fn build_log_filter(verbose: bool, quiet: bool) -> tracing_subscriber::EnvFilter {
@@ -1113,6 +1090,7 @@ async fn run_attendance_command(
                 print_json(&build_errors_response(&overview))?;
             } else {
                 use_cases::print_error_days(&overview.calendar);
+                print_warnings(&overview.warnings);
             }
         }
         AttendanceCommand::Overview(args) => {
@@ -1588,6 +1566,7 @@ fn build_errors_response(overview: &use_cases::OverviewData) -> ErrorsResponse {
             .iter()
             .map(error_day_from_overview)
             .collect(),
+        warnings: overview.warnings.clone(),
     }
 }
 
@@ -1671,6 +1650,7 @@ fn build_overview_response(overview: &use_cases::OverviewData) -> OverviewRespon
             .collect(),
         missing_days,
         suggested_actions,
+        warnings: overview.warnings.clone(),
     }
 }
 
@@ -1991,6 +1971,7 @@ async fn run_overview(
         }
     } else {
         print_overview_human(&response);
+        print_warnings(&response.warnings);
         if detailed {
             println!();
             print_calendar_verbose(&overview.calendar);
@@ -1998,6 +1979,12 @@ async fn run_overview(
     }
 
     Ok(())
+}
+
+fn print_warnings(warnings: &[ProviderError]) {
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
+    }
 }
 
 fn print_overview_human(ctx: &OverviewResponse) {
@@ -2126,9 +2113,6 @@ impl std::fmt::Display for RenderedProviderError {
 impl std::error::Error for RenderedProviderError {}
 
 fn provider_error(err: ProviderError) -> anyhow::Error {
-    if err.code == "two_factor_required" {
-        return anyhow::Error::new(err);
-    }
     if err.code == "attendance_fix_partial_commit" {
         if let Some(rendered) = err
             .details
@@ -2141,7 +2125,7 @@ fn provider_error(err: ProviderError) -> anyhow::Error {
             });
         }
     }
-    anyhow::anyhow!("{err}")
+    anyhow::Error::new(err)
 }
 
 fn render_partial_commit_message(headline: &str, details: &serde_json::Value) -> Option<String> {
@@ -2275,6 +2259,7 @@ mod tests {
                     max_days: None,
                 },
             ],
+            warnings: Vec::new(),
         }
     }
 
@@ -2455,7 +2440,7 @@ mod tests {
             save_browser_offered: Some(true),
         };
         let direct_err: anyhow::Error = TwoFactorRequiredError { challenge }.into();
-        let direct_json = two_factor_json_error(&direct_err).expect("should serialize");
+        let direct_json = json_error(&direct_err).expect("should serialize");
         assert_eq!(direct_json["error"]["code"], "two_factor_required");
         assert_eq!(
             direct_json["error"]["details"]["verification_method"],
@@ -2468,7 +2453,7 @@ mod tests {
 
         let mapped = HilanProvider::map_error("attendance_calendar_failed", direct_err);
         let wrapped = provider_error(mapped);
-        let wrapped_json = two_factor_json_error(&wrapped).expect("should preserve ProviderError");
+        let wrapped_json = json_error(&wrapped).expect("should preserve ProviderError");
         assert_eq!(wrapped_json["error"]["code"], "two_factor_required");
 
         let partial_commit = ProviderError::new(
@@ -2491,7 +2476,7 @@ mod tests {
         assert!(partial_wrapped.to_string().contains("shaon auth"));
         assert!(partial_wrapped.source().is_none());
         let partial_json =
-            two_factor_json_error(&partial_wrapped).expect("should serialize partial commit 2FA");
+            json_error(&partial_wrapped).expect("should serialize partial commit 2FA");
         assert_eq!(
             partial_json["error"]["code"],
             "attendance_fix_partial_commit"
@@ -2697,8 +2682,11 @@ mod tests {
     }
 
     /// November 2026 with vacation on 8-12 and reported hours on every other work day.
+    #[derive(Default)]
     struct NovemberProvider {
         missing: Vec<i8>,
+        rejected: Vec<i8>,
+        fix_targets_unavailable: bool,
         written: Vec<i8>,
     }
 
@@ -2761,6 +2749,9 @@ mod tests {
             &mut self,
             _month: Date,
         ) -> std::result::Result<Vec<CoreFixTarget>, ProviderError> {
+            if self.fix_targets_unavailable {
+                return Err(ProviderError::new("fix_targets_failed", "HTTP 500"));
+            }
             Ok(Vec::new())
         }
 
@@ -2770,6 +2761,12 @@ mod tests {
             mode: CoreWriteMode,
         ) -> std::result::Result<CoreWritePreview, ProviderError> {
             assert_eq!(mode, CoreWriteMode::Execute);
+            if self.rejected.contains(&change.date.day()) {
+                return Err(ProviderError::new(
+                    "attendance_submit_failed",
+                    "Hilan rejected attendance submit",
+                ));
+            }
             self.written.push(change.date.day());
             Ok(CoreWritePreview {
                 executed: true,
@@ -2795,7 +2792,7 @@ mod tests {
         for missing in [vec![2, 26], vec![1, 2, 3, 4, 5, 15, 16, 17, 18, 19, 22]] {
             let mut provider = NovemberProvider {
                 missing: missing.clone(),
-                written: Vec::new(),
+                ..Default::default()
             };
             let overview = use_cases::build_overview(&mut provider, today.first_of_month(), today)
                 .await
@@ -2837,6 +2834,83 @@ mod tests {
 
             assert_eq!(provider.written, missing, "days written by `{command}`");
         }
+    }
+
+    #[tokio::test]
+    async fn auto_fill_with_a_rejected_day_fails_and_reports_each_day() {
+        let today = Date::new(2026, 11, 30).unwrap();
+        let mut provider = NovemberProvider {
+            missing: vec![2, 26],
+            rejected: vec![2],
+            ..Default::default()
+        };
+        let calendar = provider
+            .month_calendar(today.first_of_month())
+            .await
+            .unwrap();
+        let result = use_cases::auto_fill(
+            &mut provider,
+            &calendar,
+            use_cases::AutoFillOptions {
+                type_code: Some("0".to_string()),
+                type_display: "work day".to_string(),
+                hours: None,
+                project: None,
+                include_weekends: false,
+                mode: CoreWriteMode::Execute,
+                max_days: 10,
+                today,
+            },
+        )
+        .await;
+
+        let err = result.expect_err("a rejected day must not end as a success");
+        assert_eq!(
+            provider.written,
+            [26],
+            "a rejection does not stop later days"
+        );
+        assert_eq!(err.code, "auto_fill_days_failed");
+        assert!(err
+            .message
+            .contains("2026-11-02 Mon (attendance_submit_failed"));
+        let details = err.details.expect("progress");
+        assert_eq!(details["failed_days"][0]["date"], "2026-11-02 Mon");
+        assert_eq!(details["completed_days"][0]["date"], "2026-11-26 Thu");
+    }
+
+    #[test]
+    fn json_error_keeps_the_code_and_details_of_every_provider_error() {
+        let err = provider_error(
+            ProviderError::new("attendance_submit_outcome_unknown", "no answer")
+                .with_details(serde_json::json!({"completed_days": ["2026-04-05"]})),
+        );
+
+        assert_eq!(
+            json_error(&err),
+            Some(serde_json::json!({"error": {
+                "code": "attendance_submit_outcome_unknown",
+                "message": "no answer",
+                "retryable": false,
+                "details": {"completed_days": ["2026-04-05"]},
+            }}))
+        );
+    }
+
+    #[tokio::test]
+    async fn errors_response_warns_when_the_fix_targets_are_unavailable() {
+        let today = Date::new(2026, 11, 30).unwrap();
+        let mut provider = NovemberProvider {
+            fix_targets_unavailable: true,
+            ..Default::default()
+        };
+        let overview = use_cases::build_overview(&mut provider, today.first_of_month(), today)
+            .await
+            .expect("overview without fix targets");
+
+        let value = serde_json::to_value(build_errors_response(&overview)).unwrap();
+
+        assert_eq!(value["warnings"][0]["code"], "fix_targets_failed");
     }
 
     #[test]

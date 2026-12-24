@@ -35,6 +35,8 @@ enough.
 - Never autonomously rerun a write with `--execute`.
 - After an error code that ends in `_outcome_unknown`, read back attendance state
   before proposing another submission.
+- `auto_fill_days_failed` is a partial result: `details.completed_days` are
+  saved and `details.failed_days` are not. Report both to the user.
 - CAPTCHA and attended login steps must be completed by the user.
 
 Example safe flow:

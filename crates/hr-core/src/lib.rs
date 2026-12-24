@@ -176,7 +176,7 @@ pub struct ReportTable {
     pub rows: Vec<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderError {
     pub code: Cow<'static, str>,
     pub message: String,

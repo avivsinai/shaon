@@ -50,6 +50,8 @@ pub struct OverviewData {
     pub error_days: Vec<OverviewErrorDay>,
     pub missing_days: Vec<Date>,
     pub suggested_actions: Vec<SuggestedActionPlan>,
+    /// Lookups that failed, so an empty part of the overview is unknown, not absent.
+    pub warnings: Vec<ProviderError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +103,6 @@ pub struct AutoFillSummary {
     pub total_candidates: u32,
     pub filled: u32,
     pub skipped: u32,
-    pub failed: u32,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -122,7 +123,16 @@ pub async fn build_overview<P: AttendanceProvider>(
     let identity = provider.identity().await?;
     let calendar = provider.month_calendar(month).await?;
     let attendance_types = load_attendance_types(provider).await?;
-    let fix_targets = load_fix_targets(provider, month).await?;
+    let mut warnings = Vec::new();
+    let fix_targets = match provider.fix_targets(month).await {
+        Ok(targets) => targets,
+        Err(err) if err.code == "two_factor_required" => return Err(err),
+        Err(mut err) => {
+            err.message = format!("could not look up the fix targets: {}", err.message);
+            warnings.push(err);
+            Vec::new()
+        }
+    };
     let fix_targets_by_date = group_fix_targets_by_date(fix_targets);
 
     let is_current_month = month.year() == today.year() && month.month() == today.month();
@@ -195,6 +205,7 @@ pub async fn build_overview<P: AttendanceProvider>(
         error_days,
         missing_days,
         suggested_actions,
+        warnings,
     })
 }
 
@@ -668,8 +679,34 @@ pub async fn auto_fill<P: AttendanceProvider>(
         });
     }
 
-    let failed = filled.iter().filter(|day| day.status == "failed").count() as u32;
-    let filled_ok = filled.iter().filter(|day| day.status != "failed").count() as u32;
+    let (failed_days, completed_days): (Vec<_>, Vec<_>) =
+        filled.iter().partition(|day| day.status == "failed");
+    if !failed_days.is_empty() {
+        let failures: Vec<String> = failed_days
+            .iter()
+            .map(|day| {
+                format!(
+                    "{} ({})",
+                    day.date,
+                    day.error.as_deref().unwrap_or_default()
+                )
+            })
+            .collect();
+        return Err(ProviderError::new(
+            "auto_fill_days_failed",
+            format!(
+                "{} of {candidate_count} day(s) were not saved: {}. The other {} day(s) were saved.",
+                failed_days.len(),
+                failures.join(", "),
+                completed_days.len(),
+            ),
+        )
+        .with_details(serde_json::json!({
+            "completed_days": completed_days,
+            "failed_days": failed_days,
+        })));
+    }
+    let filled_count = filled.len() as u32;
     let skipped_count = skipped.len() as u32;
 
     Ok(AutoFillResult {
@@ -684,9 +721,8 @@ pub async fn auto_fill<P: AttendanceProvider>(
         skipped,
         summary: AutoFillSummary {
             total_candidates: candidate_count,
-            filled: filled_ok,
+            filled: filled_count,
             skipped: skipped_count,
-            failed,
         },
     })
 }
@@ -819,10 +855,6 @@ pub fn print_auto_fill(result: &AutoFillResult) {
         let status_part = match day.status.as_str() {
             "would_fill" => " [would fill]".to_string(),
             "success" => " [filled]".to_string(),
-            "failed" => format!(
-                " [FAILED: {}]",
-                day.error.as_deref().unwrap_or("unknown error")
-            ),
             other => format!(" [{other}]"),
         };
         println!(
@@ -849,22 +881,15 @@ pub fn print_auto_fill(result: &AutoFillResult) {
 
     println!();
     if result.mode == "dry_run" {
-        if result.summary.failed > 0 {
-            println!(
-                "Summary: {} days ready, {} failed, {} skipped",
-                result.summary.filled, result.summary.failed, result.summary.skipped,
-            );
-        } else {
-            println!(
-                "Summary: {} days to fill, {} skipped",
-                result.summary.total_candidates, result.summary.skipped,
-            );
-            println!("Run with --execute to submit.");
-        }
+        println!(
+            "Summary: {} days to fill, {} skipped",
+            result.summary.total_candidates, result.summary.skipped,
+        );
+        println!("Run with --execute to submit.");
     } else {
         println!(
-            "Summary: {} filled, {} failed, {} skipped",
-            result.summary.filled, result.summary.failed, result.summary.skipped,
+            "Summary: {} filled, {} skipped",
+            result.summary.filled, result.summary.skipped,
         );
     }
 }
@@ -1094,20 +1119,6 @@ async fn load_attendance_types<P: AttendanceProvider>(
         Err(err) if err.code == "two_factor_required" => Err(err),
         Err(err) => {
             tracing::debug!("attendance types lookup failed: {err}");
-            Ok(Vec::new())
-        }
-    }
-}
-
-async fn load_fix_targets<P: AttendanceProvider>(
-    provider: &mut P,
-    month: Date,
-) -> Result<Vec<FixTarget>, ProviderError> {
-    match provider.fix_targets(month).await {
-        Ok(targets) => Ok(targets),
-        Err(err) if err.code == "two_factor_required" => Err(err),
-        Err(err) => {
-            tracing::debug!("fix target lookup failed: {err}");
             Ok(Vec::new())
         }
     }
