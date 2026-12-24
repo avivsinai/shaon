@@ -2481,6 +2481,7 @@ name = "shaon-cli"
 version = "0.14.11"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "clap_complete",
  "hr-core",
@@ -2492,6 +2493,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shaon-mcp",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "zeroize",

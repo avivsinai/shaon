@@ -151,9 +151,10 @@ enum SuggestedAction {
     FillMissing {
         reason: String,
         safety: String,
-        from: String,
-        to: String,
+        command: String,
+        month: String,
         count: u32,
+        dates: Vec<String>,
     },
 }
 
@@ -446,7 +447,7 @@ struct AutoFillArgs {
     include_weekends: bool,
 
     /// Safety cap: max days to fill in one run (default: 10)
-    #[arg(long, default_value = "10")]
+    #[arg(long, default_value_t = use_cases::DEFAULT_AUTO_FILL_MAX_DAYS)]
     max_days: u32,
 
     #[command(flatten)]
@@ -1736,13 +1737,28 @@ fn suggested_action_from_plan(action: &use_cases::SuggestedActionPlan) -> Sugges
                 })
                 .collect(),
         },
-        use_cases::SuggestedActionPlan::FillMissing { from, to, count } => {
+        use_cases::SuggestedActionPlan::FillMissing {
+            month,
+            dates,
+            max_days,
+        } => {
+            let month = month.strftime("%Y-%m").to_string();
+            let mut command = format!(
+                "shaon attendance auto-fill --month {month} --type <type> --hours <HH:MM-HH:MM>"
+            );
+            if let Some(max_days) = max_days {
+                command.push_str(&format!(" --max-days {max_days}"));
+            }
             SuggestedAction::FillMissing {
-                reason: format!("{count} work day(s) have no attendance report"),
+                reason: format!("{} work day(s) have no attendance report", dates.len()),
                 safety: "dry_run_default".to_string(),
-                from: from.strftime("%Y-%m-%d").to_string(),
-                to: to.strftime("%Y-%m-%d").to_string(),
-                count: *count,
+                command,
+                month,
+                count: dates.len() as u32,
+                dates: dates
+                    .iter()
+                    .map(|date| date.strftime("%Y-%m-%d").to_string())
+                    .collect(),
             }
         }
     }
@@ -2025,14 +2041,8 @@ fn print_overview_human(ctx: &OverviewResponse) {
                     format!("shaon attendance errors --month {month}"),
                 ),
                 SuggestedAction::FillMissing {
-                    from, to, reason, ..
-                } => (
-                    "fill_missing",
-                    reason.as_str(),
-                    format!(
-                        "shaon attendance report range --from {from} --to {to} --type <type> --hours <HH:MM-HH:MM>"
-                    ),
-                ),
+                    command, reason, ..
+                } => ("fill_missing", reason.as_str(), command.clone()),
             };
             println!("  [{kind}] {reason} -- {cmd_hint}");
         }
@@ -2260,9 +2270,9 @@ mod tests {
                     fixable_targets,
                 },
                 use_cases::SuggestedActionPlan::FillMissing {
-                    from: missing_day.date,
-                    to: missing_day.date,
-                    count: 1,
+                    month,
+                    dates: vec![missing_day.date],
+                    max_days: None,
                 },
             ],
         }
@@ -2682,7 +2692,151 @@ mod tests {
         assert_eq!(value["suggested_actions"][0]["month"], "2026-04");
         assert!(value["suggested_actions"][0].get("params").is_none());
         assert_eq!(value["suggested_actions"][1]["kind"], "fill_missing");
-        assert_eq!(value["suggested_actions"][1]["from"], "2026-04-09");
+        assert_eq!(value["suggested_actions"][1]["month"], "2026-04");
+        assert_eq!(value["suggested_actions"][1]["dates"][0], "2026-04-09");
+    }
+
+    /// November 2026 with vacation on 8-12 and reported hours on every other work day.
+    struct NovemberProvider {
+        missing: Vec<i8>,
+        written: Vec<i8>,
+    }
+
+    #[async_trait::async_trait]
+    impl AttendanceProvider for NovemberProvider {
+        async fn identity(&mut self) -> std::result::Result<UserIdentity, ProviderError> {
+            Ok(UserIdentity {
+                user_id: "123".to_string(),
+                employee_id: "123".to_string(),
+                display_name: "Test User".to_string(),
+                is_manager: false,
+            })
+        }
+
+        async fn month_calendar(
+            &mut self,
+            month: Date,
+        ) -> std::result::Result<MonthCalendar, ProviderError> {
+            let days = (1..=30)
+                .map(|day| {
+                    let date = Date::new(2026, 11, day).unwrap();
+                    let (hours, attendance_type) = match day {
+                        _ if self.missing.contains(&day) || hr_core::is_weekend(date) => {
+                            (None, None)
+                        }
+                        8..=12 => (None, Some("vacation")),
+                        _ => (Some(("08:12", "17:40")), Some("work day")),
+                    };
+                    CalendarDay {
+                        date,
+                        day_name: date.strftime("%a").to_string(),
+                        has_error: false,
+                        error_message: None,
+                        entry_time: hours.map(|(entry, _)| entry.to_string()),
+                        exit_time: hours.map(|(_, exit)| exit.to_string()),
+                        attendance_type: attendance_type.map(str::to_string),
+                        total_hours: None,
+                        source: if attendance_type.is_some() {
+                            AttendanceSource::UserReported
+                        } else {
+                            AttendanceSource::Unreported
+                        },
+                    }
+                })
+                .collect();
+            Ok(MonthCalendar {
+                month,
+                employee_id: "123".to_string(),
+                days,
+            })
+        }
+
+        async fn attendance_types(
+            &mut self,
+        ) -> std::result::Result<Vec<CoreAttendanceType>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn fix_targets(
+            &mut self,
+            _month: Date,
+        ) -> std::result::Result<Vec<CoreFixTarget>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        async fn submit_day(
+            &mut self,
+            change: &hr_core::AttendanceChange,
+            mode: CoreWriteMode,
+        ) -> std::result::Result<CoreWritePreview, ProviderError> {
+            assert_eq!(mode, CoreWriteMode::Execute);
+            self.written.push(change.date.day());
+            Ok(CoreWritePreview {
+                executed: true,
+                summary: String::new(),
+                provider_debug: None,
+            })
+        }
+
+        async fn fix_day(
+            &mut self,
+            _target: &CoreFixTarget,
+            _change: &hr_core::AttendanceChange,
+            _mode: CoreWriteMode,
+        ) -> std::result::Result<CoreWritePreview, ProviderError> {
+            unreachable!("no error days")
+        }
+    }
+
+    #[tokio::test]
+    async fn suggested_fill_command_writes_only_the_missing_days() {
+        let today = Date::new(2026, 11, 30).unwrap();
+        // The second case is above the default cap of 10 days.
+        for missing in [vec![2, 26], vec![1, 2, 3, 4, 5, 15, 16, 17, 18, 19, 22]] {
+            let mut provider = NovemberProvider {
+                missing: missing.clone(),
+                written: Vec::new(),
+            };
+            let overview = use_cases::build_overview(&mut provider, today.first_of_month(), today)
+                .await
+                .expect("overview");
+            let action =
+                serde_json::to_value(&build_overview_response(&overview).suggested_actions[0])
+                    .expect("serialize action");
+            let command = action["command"]
+                .as_str()
+                .unwrap_or("")
+                .replace("<type>", "0")
+                .replace("<HH:MM-HH:MM>", "09:00-18:00");
+
+            match Cli::try_parse_from(command.split(' ').chain(["--execute"])).map(|c| c.command) {
+                Ok(Commands::Attendance {
+                    command: AttendanceCommand::AutoFill(args),
+                }) => {
+                    let month = parse_month_or_current(args.month.as_deref()).expect("month");
+                    let calendar = provider.month_calendar(month).await.expect("calendar");
+                    use_cases::auto_fill(
+                        &mut provider,
+                        &calendar,
+                        use_cases::AutoFillOptions {
+                            type_code: args.r#type,
+                            type_display: String::new(),
+                            hours: args.hours.as_deref().map(|h| parse_hours_range(h).unwrap()),
+                            project: args.project,
+                            include_weekends: args.include_weekends,
+                            mode: args.write_mode.provider_mode(),
+                            max_days: args.max_days,
+                            today,
+                        },
+                    )
+                    .await
+                    .expect("auto-fill");
+                }
+                _ => panic!("overview must suggest attendance auto-fill, got {action}"),
+            }
+
+            assert_eq!(provider.written, missing, "days written by `{command}`");
+        }
     }
 
     #[test]
