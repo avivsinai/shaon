@@ -457,7 +457,7 @@ pub async fn auto_fill<P: AttendanceProvider>(
             });
             continue;
         }
-        if day.is_reported() && !is_day_partial(day) && !is_day_missing(day) {
+        if day.is_reported() && !is_day_partial(day) {
             skipped.push(SkippedDay {
                 date: date_display,
                 reason: "already_filled".to_string(),
@@ -1172,19 +1172,8 @@ fn auto_fill_change(date: Date, options: &AutoFillOptions) -> AttendanceChange {
     }
 }
 
-fn is_day_missing(day: &CalendarDay) -> bool {
-    day.is_auto_filled()
-        || (day.entry_time.is_none()
-            && day.exit_time.is_none()
-            && day.attendance_type.is_none()
-            && day.total_hours.is_none())
-}
-
 fn is_day_partial(day: &CalendarDay) -> bool {
-    if is_day_missing(day) {
-        return false;
-    }
-    day.entry_time.is_some() != day.exit_time.is_some()
+    !day.is_auto_filled() && day.entry_time.is_some() != day.exit_time.is_some()
 }
 
 #[cfg(test)]

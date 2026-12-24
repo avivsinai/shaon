@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - The `fill_missing` action in `attendance overview` and MCP `shaon_overview` now suggests auto-fill for the month, which writes only the missing days. It used to suggest a date range that also replaced reported days and deleted leave between them. In JSON, `month` and `dates` replace `from` and `to`; the CLI adds `command`, and MCP adds `tool` and, above the 10-day limit, `max_days`.
+- Auto-fill skips every day that `attendance overview` counts as reported. It used to replace leave days that Hilan shows without a type name, and delete the leave.
 
 ## [0.14.11] - 2026-12-16
 ### Fixed

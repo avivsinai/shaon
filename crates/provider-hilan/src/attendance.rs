@@ -3520,6 +3520,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn untitled_leave_day_is_already_filled_for_auto_fill() {
+        let html = r#"
+            <table><tr><td class="calendarAbcenseDay" Days="9441" aria-label="6">
+            <table><tr><td class="dTS">6</td></tr><tr><td class="calendarMessageCell">
+            <div class="cDM">&nbsp;</div></td></tr></table></td></tr></table>
+        "#;
+        let month = Date::new(2025, 11, 1).unwrap();
+        let calendar = hr_core::MonthCalendar::from(MonthCalendar {
+            month,
+            employee_id: "460627".to_string(),
+            days: parse_calendar_html(html, month).expect("parse leave cell"),
+        });
+        let result = hr_core::use_cases::auto_fill(
+            &mut NoWriteProvider,
+            &calendar,
+            hr_core::use_cases::AutoFillOptions {
+                type_code: Some("0".to_string()),
+                type_display: "work day".to_string(),
+                hours: Some(("09:00".to_string(), "18:00".to_string())),
+                project: None,
+                include_weekends: false,
+                mode: hr_core::WriteMode::DryRun,
+                max_days: 5,
+                today: Date::new(2025, 11, 6).unwrap(),
+            },
+        )
+        .await
+        .expect("preview auto-fill");
+        assert_eq!(
+            result.summary.total_candidates, 0,
+            "auto-fill must not replace a leave day that overview counts as reported"
+        );
+        assert_eq!(result.skipped[0].reason, "already_filled");
+    }
+
     struct NoWriteProvider;
 
     #[async_trait::async_trait]
