@@ -4,7 +4,7 @@
     {
       "id": 1,
       "prompt": "I forgot to report my attendance for the past week at work. Can you check what days are missing and fill them in as regular work days, 9 to 6?",
-      "expected_output": "Agent should use shaon attendance overview --json or shaon attendance status --json to check the month, identify missing days, then use shaon attendance report range with --type and --hours to fill them. Should show dry-run first, then ask user to confirm before --execute."
+      "expected_output": "Agent should use shaon attendance overview --json or shaon attendance status --json to check the month, identify missing days, then use shaon attendance report day with --type and --hours for each missing day of that week, or shaon attendance auto-fill --month when the month has no other missing days. Should show dry-run first, then ask user to confirm before --execute."
     },
     {
       "id": 2,

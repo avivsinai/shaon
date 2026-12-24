@@ -132,10 +132,14 @@ async fn overview_is_planned_from_provider_traits() {
         overview.suggested_actions[0],
         SuggestedActionPlan::FixErrors { count: 1, .. }
     ));
-    assert!(matches!(
+    assert_eq!(
         overview.suggested_actions[1],
-        SuggestedActionPlan::FillMissing { count: 1, .. }
-    ));
+        SuggestedActionPlan::FillMissing {
+            month,
+            dates: overview.missing_days.clone(),
+            max_days: None,
+        }
+    );
 }
 
 struct RecordingProvider {

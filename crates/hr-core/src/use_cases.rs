@@ -8,6 +8,9 @@ use crate::{
     WritePreview,
 };
 
+/// Most days `auto_fill` writes in one run unless the caller raises the limit.
+pub const DEFAULT_AUTO_FILL_MAX_DAYS: u32 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewSummary {
     pub total_work_days: u32,
@@ -30,9 +33,10 @@ pub enum SuggestedActionPlan {
         fixable_targets: Vec<FixTarget>,
     },
     FillMissing {
-        from: Date,
-        to: Date,
-        count: u32,
+        month: Date,
+        dates: Vec<Date>,
+        /// The auto-fill limit to pass when `dates` exceeds the default one.
+        max_days: Option<u32>,
     },
 }
 
@@ -174,11 +178,11 @@ pub async fn build_overview<P: AttendanceProvider>(
             fixable_targets,
         });
     }
-    if let (Some(from), Some(to)) = (missing_days.first().copied(), missing_days.last().copied()) {
+    if !missing_days.is_empty() {
         suggested_actions.push(SuggestedActionPlan::FillMissing {
-            from,
-            to,
-            count: missing_days.len() as u32,
+            month,
+            dates: missing_days.clone(),
+            max_days: Some(summary.missing).filter(|count| *count > DEFAULT_AUTO_FILL_MAX_DAYS),
         });
     }
 

@@ -243,9 +243,12 @@ enum SuggestedAction {
     FillMissing {
         reason: String,
         safety: String,
-        from: String,
-        to: String,
+        tool: String,
+        month: String,
         count: u32,
+        dates: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_days: Option<u32>,
     },
 }
 
@@ -555,15 +558,22 @@ fn suggested_action_from_plan(action: &use_cases::SuggestedActionPlan) -> Sugges
                 })
                 .collect(),
         },
-        use_cases::SuggestedActionPlan::FillMissing { from, to, count } => {
-            SuggestedAction::FillMissing {
-                reason: format!("{count} work day(s) have no attendance report"),
-                safety: "dry_run_default".to_string(),
-                from: from.strftime("%Y-%m-%d").to_string(),
-                to: to.strftime("%Y-%m-%d").to_string(),
-                count: *count,
-            }
-        }
+        use_cases::SuggestedActionPlan::FillMissing {
+            month,
+            dates,
+            max_days,
+        } => SuggestedAction::FillMissing {
+            reason: format!("{} work day(s) have no attendance report", dates.len()),
+            safety: "dry_run_default".to_string(),
+            tool: "shaon_auto_fill".to_string(),
+            month: month.strftime("%Y-%m").to_string(),
+            count: dates.len() as u32,
+            dates: dates
+                .iter()
+                .map(|date| date.strftime("%Y-%m-%d").to_string())
+                .collect(),
+            max_days: *max_days,
+        },
     }
 }
 
@@ -859,7 +869,9 @@ impl ShaonMcpServer {
             let mut provider = new_provider().await?;
             let execute = req.execute.unwrap_or(false);
             let include_weekends = req.include_weekends.unwrap_or(false);
-            let max_days = req.max_days.unwrap_or(10);
+            let max_days = req
+                .max_days
+                .unwrap_or(use_cases::DEFAULT_AUTO_FILL_MAX_DAYS);
             let month = parse_month_or_current(req.month.as_deref())?;
             let hours = req.hours.as_deref().map(parse_hours_range).transpose()?;
 
@@ -1136,7 +1148,7 @@ impl ShaonMcpServer {
     }
 
     #[tool(
-        description = "Get overview for a month. Returns { user, month, summary, attendance_types, error_days, missing_days, suggested_actions }. missing_days is an array of { date, day_name }. suggested_actions is a tagged union keyed by kind, with action fields at the top level rather than nested under params."
+        description = "Get overview for a month. Returns { user, month, summary, attendance_types, error_days, missing_days, suggested_actions }. missing_days is an array of { date, day_name }. suggested_actions is a tagged union keyed by kind, with action fields at the top level rather than nested under params. fill_missing names the tool that fills only its missing dates; pass its month, and max_days when present, to that tool."
     )]
     async fn shaon_overview(&self, Parameters(req): Parameters<OverviewParam>) -> String {
         json_or_error(|| async {
@@ -1259,9 +1271,9 @@ mod tests {
                     fixable_targets,
                 },
                 use_cases::SuggestedActionPlan::FillMissing {
-                    from: missing_day.date,
-                    to: missing_day.date,
-                    count: 1,
+                    month,
+                    dates: vec![missing_day.date],
+                    max_days: None,
                 },
             ],
         }
@@ -1327,6 +1339,8 @@ mod tests {
         assert_eq!(value["suggested_actions"][0]["month"], "2026-04");
         assert!(value["suggested_actions"][0].get("params").is_none());
         assert_eq!(value["suggested_actions"][1]["kind"], "fill_missing");
-        assert_eq!(value["suggested_actions"][1]["from"], "2026-04-09");
+        assert_eq!(value["suggested_actions"][1]["tool"], "shaon_auto_fill");
+        assert_eq!(value["suggested_actions"][1]["month"], "2026-04");
+        assert_eq!(value["suggested_actions"][1]["dates"][0], "2026-04-09");
     }
 }
