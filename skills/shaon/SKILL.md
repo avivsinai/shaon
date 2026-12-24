@@ -33,8 +33,9 @@ enough.
 - Run with `--execute` (or MCP `execute: true`) only after the user explicitly
   authorizes that concrete submission.
 - Never autonomously rerun a write with `--execute`.
-- After an error code that ends in `_outcome_unknown`, read back attendance state
-  before proposing another submission.
+- After a timeout, a transport error, or an error that says the outcome is
+  unknown (such as a code that ends in `_outcome_unknown`), read back attendance
+  state before proposing another submission.
 - `auto_fill_days_failed` is a partial result: `details.completed_days` are
   saved and `details.failed_days` are not. Report both to the user.
 - CAPTCHA and attended login steps must be completed by the user.
