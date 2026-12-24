@@ -215,6 +215,7 @@ struct ErrorsResponse {
     employee_id: String,
     error_count: usize,
     errors: Vec<ErrorDayResponse>,
+    warnings: Vec<ProviderError>,
 }
 
 #[derive(Debug, Serialize)]
@@ -277,6 +278,7 @@ struct OverviewResponse {
     error_days: Vec<ErrorDayResponse>,
     missing_days: Vec<MissingDay>,
     suggested_actions: Vec<SuggestedAction>,
+    warnings: Vec<ProviderError>,
 }
 
 // ---------------------------------------------------------------------------
@@ -319,34 +321,30 @@ async fn new_provider() -> Result<HilanProvider, ToolError> {
         .map_err(|e| ToolError::new("provider_init_failed", format!("provider error: {e}")))
 }
 
-/// Convert a fallible async block result into a JSON string, wrapping errors
-/// with a structured envelope so downstream MCP clients can branch on `code`.
-async fn json_or_error<F, Fut>(f: F) -> String
+/// Convert a fallible async block result into a JSON string. A failure becomes a
+/// structured envelope in `Err`, which rmcp sends with `isError: true`.
+async fn json_or_error<F, Fut>(f: F) -> Result<String, String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, ToolError>>,
 {
-    match f().await {
-        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|e| {
-            serde_json::to_string(&serde_json::json!({
+    f().await
+        .and_then(|value| {
+            serde_json::to_string_pretty(&value).map_err(|e| {
+                ToolError::new("serialization_failed", format!("serialization failed: {e}"))
+            })
+        })
+        .map_err(|err| {
+            serde_json::json!({
                 "error": {
-                    "code": "serialization_failed",
-                    "message": format!("serialization failed: {e}"),
-                    "retryable": false,
+                    "code": err.code,
+                    "message": err.message,
+                    "retryable": err.retryable,
+                    "details": err.details,
                 }
-            }))
-            .unwrap_or_default()
-        }),
-        Err(err) => serde_json::to_string(&serde_json::json!({
-            "error": {
-                "code": err.code,
-                "message": err.message,
-                "retryable": err.retryable,
-                "details": err.details,
-            }
-        }))
-        .unwrap_or_default(),
-    }
+            })
+            .to_string()
+        })
 }
 
 fn to_json_value<T: Serialize>(value: &T) -> Result<serde_json::Value, ToolError> {
@@ -583,6 +581,7 @@ fn build_errors_response(overview: &use_cases::OverviewData) -> ErrorsResponse {
         employee_id: overview.calendar.employee_id.clone(),
         error_count: overview.error_days.len(),
         errors: overview.error_days.iter().map(error_day_response).collect(),
+        warnings: overview.warnings.clone(),
     }
 }
 
@@ -617,6 +616,7 @@ fn build_overview_response(overview: &use_cases::OverviewData) -> OverviewRespon
             .iter()
             .map(suggested_action_from_plan)
             .collect(),
+        warnings: overview.warnings.clone(),
     }
 }
 
@@ -687,7 +687,10 @@ impl ShaonMcpServer {
     #[tool(
         description = "Get attendance calendar for a month. Returns { month, employee_id, days[] } where each day includes date, day_name, entry_time, exit_time, attendance_type, total_hours, has_error, error_message, and source."
     )]
-    async fn shaon_status(&self, Parameters(req): Parameters<MonthParam>) -> String {
+    async fn shaon_status(
+        &self,
+        Parameters(req): Parameters<MonthParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let month = parse_month(&req.month)?;
@@ -702,9 +705,12 @@ impl ShaonMcpServer {
     }
 
     #[tool(
-        description = "Get attendance errors for a month. Returns { month, employee_id, error_count, errors[] } where each error day includes date, day_name, error_message, fix_params, and fix_params_candidates."
+        description = "Get attendance errors for a month. Returns { month, employee_id, error_count, errors[], warnings[] } where each error day includes date, day_name, error_message, fix_params, and fix_params_candidates. A fix_targets_failed warning means that fix_params is unknown."
     )]
-    async fn shaon_errors(&self, Parameters(req): Parameters<MonthParam>) -> String {
+    async fn shaon_errors(
+        &self,
+        Parameters(req): Parameters<MonthParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let month = parse_month(&req.month)?;
@@ -719,7 +725,7 @@ impl ShaonMcpServer {
     }
 
     #[tool(description = "List available attendance types from the provider cache or live sync.")]
-    async fn shaon_types(&self) -> String {
+    async fn shaon_types(&self) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let subdomain = provider.client().config().subdomain.clone();
@@ -745,7 +751,10 @@ impl ShaonMcpServer {
     #[tool(
         description = "Clock in for today. Defaults to dry-run preview unless execute is true. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_clock_in(&self, Parameters(req): Parameters<ClockInParam>) -> String {
+    async fn shaon_clock_in(
+        &self,
+        Parameters(req): Parameters<ClockInParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let preview = provider
@@ -775,7 +784,10 @@ impl ShaonMcpServer {
     #[tool(
         description = "Clock out for today. Defaults to dry-run preview unless execute is true. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_clock_out(&self, Parameters(req): Parameters<ClockOutParam>) -> String {
+    async fn shaon_clock_out(
+        &self,
+        Parameters(req): Parameters<ClockOutParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let preview = provider
@@ -805,7 +817,7 @@ impl ShaonMcpServer {
     #[tool(
         description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat). Returns one full server-generated preview object per processed day so a client can show the dry-run before approval. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_fill(&self, Parameters(req): Parameters<FillParam>) -> String {
+    async fn shaon_fill(&self, Parameters(req): Parameters<FillParam>) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let execute = req.execute.unwrap_or(false);
@@ -864,7 +876,10 @@ impl ShaonMcpServer {
     #[tool(
         description = "Automatically fill all missing days in a month. Defaults to dry-run preview. Skips weekends. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_auto_fill(&self, Parameters(req): Parameters<AutoFillParam>) -> String {
+    async fn shaon_auto_fill(
+        &self,
+        Parameters(req): Parameters<AutoFillParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let execute = req.execute.unwrap_or(false);
@@ -922,7 +937,10 @@ impl ShaonMcpServer {
     #[tool(
         description = "Resolve a single attendance error day. Auto-detects the provider fix target for the day. Defaults to dry-run preview. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
-    async fn shaon_resolve(&self, Parameters(req): Parameters<ResolveParam>) -> String {
+    async fn shaon_resolve(
+        &self,
+        Parameters(req): Parameters<ResolveParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let date = parse_date(&req.date)?;
@@ -951,7 +969,10 @@ impl ShaonMcpServer {
     }
 
     #[tool(description = "Get salary summary for recent months.")]
-    async fn shaon_salary(&self, Parameters(req): Parameters<SalaryParam>) -> String {
+    async fn shaon_salary(
+        &self,
+        Parameters(req): Parameters<SalaryParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let summary = provider
@@ -985,7 +1006,7 @@ impl ShaonMcpServer {
     async fn shaon_payslip_download(
         &self,
         Parameters(req): Parameters<PayslipDownloadParam>,
-    ) -> String {
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let month = parse_month_or_previous(req.month.as_deref())?;
             let output_path = req.output_path.as_ref().map(PathBuf::from);
@@ -1043,7 +1064,7 @@ impl ShaonMcpServer {
     async fn shaon_form106_download(
         &self,
         Parameters(req): Parameters<Form106DownloadParam>,
-    ) -> String {
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let year = req
                 .year
@@ -1095,7 +1116,7 @@ impl ShaonMcpServer {
     }
 
     #[tool(description = "Show the analyzed attendance sheet as a stable report table schema.")]
-    async fn shaon_sheet(&self) -> String {
+    async fn shaon_sheet(&self) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let table = provider
@@ -1108,7 +1129,7 @@ impl ShaonMcpServer {
     }
 
     #[tool(description = "Show the attendance correction log as a stable report table schema.")]
-    async fn shaon_corrections(&self) -> String {
+    async fn shaon_corrections(&self) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let table = provider
@@ -1121,7 +1142,7 @@ impl ShaonMcpServer {
     }
 
     #[tool(description = "Show absences initial data (attendance symbols and display names).")]
-    async fn shaon_absences(&self) -> String {
+    async fn shaon_absences(&self) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let symbols = use_cases::load_absence_symbols(&mut provider)
@@ -1148,9 +1169,12 @@ impl ShaonMcpServer {
     }
 
     #[tool(
-        description = "Get overview for a month. Returns { user, month, summary, attendance_types, error_days, missing_days, suggested_actions }. missing_days is an array of { date, day_name }. suggested_actions is a tagged union keyed by kind, with action fields at the top level rather than nested under params. fill_missing names the tool that fills only its missing dates; pass its month, and max_days when present, to that tool."
+        description = "Get overview for a month. Returns { user, month, summary, attendance_types, error_days, missing_days, suggested_actions, warnings }. missing_days is an array of { date, day_name }. suggested_actions is a tagged union keyed by kind, with action fields at the top level rather than nested under params. fill_missing names the tool that fills only its missing dates; pass its month, and max_days when present, to that tool."
     )]
-    async fn shaon_overview(&self, Parameters(req): Parameters<OverviewParam>) -> String {
+    async fn shaon_overview(
+        &self,
+        Parameters(req): Parameters<OverviewParam>,
+    ) -> Result<String, String> {
         json_or_error(|| async {
             let mut provider = new_provider().await?;
             let month = parse_month_or_current(req.month.as_deref())?;
@@ -1205,6 +1229,25 @@ mod tests {
     }
     use hr_core::{AttendanceSource, CalendarDay, MonthCalendar, UserIdentity};
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn failed_tool_call_is_marked_as_an_error() {
+        use rmcp::{handler::server::tool::IntoCallToolResult, model::CallToolResponse};
+
+        let response = ShaonMcpServer::new()
+            .shaon_payslip_download(Parameters(PayslipDownloadParam {
+                month: None,
+                output_path: None,
+                include_bytes: None,
+            }))
+            .await
+            .into_call_tool_result();
+
+        let Ok(CallToolResponse::Complete(result)) = response else {
+            panic!("expected a complete tool result, got {response:?}");
+        };
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+    }
 
     #[test]
     fn get_info_reports_shaon_identity() {
@@ -1276,6 +1319,7 @@ mod tests {
                     max_days: None,
                 },
             ],
+            warnings: Vec::new(),
         }
     }
 

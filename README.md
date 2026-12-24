@@ -187,6 +187,9 @@ JSON contract notes for agents:
 - `shaon attendance overview --json` returns `missing_days` as `{ date, day_name }` objects rather than bare strings.
 - `suggested_actions` is a tagged union keyed by `kind`; action fields live at the top level rather than inside a generic `params` bag. `fill_missing` carries `month`, `count`, `dates` and the auto-fill `command` to run; MCP returns `tool: "shaon_auto_fill"` in place of `command`, plus `max_days` when more than 10 days are missing.
 - `shaon attendance overview --json --detailed` adds a top-level `days[]` array using the same schema as `attendance status --json`.
+- A failure that has an error code prints `{ "error": { code, message, retryable, details } }` on stdout under `--json`, and the command exits 1. MCP tools return the same object with `isError: true`. Failures without a code are plain text on stderr, also with exit 1: bad arguments, configuration errors, and failures of `auth`, `attendance report today`, `payroll payslip view` and `cache refresh` other than `two_factor_required`.
+- `attendance auto-fill` continues after a day that Hilan rejects, and then fails with `auto_fill_days_failed`; `details` lists `completed_days` and `failed_days`.
+- `warnings` in `attendance errors` and `attendance overview` lists lookups that failed. With a `fix_targets_failed` warning, a null `fix_params` means unknown, not that the error has no fix.
 
 ### Report or fix attendance
 
@@ -256,6 +259,7 @@ An empty day can display a default work type. You can still specify the intended
 - Treat attendance writes as human-attested actions under your identity.
 - Write commands preview by default.
 - Use `--execute` in the CLI, or `execute: true` over MCP, only after reviewing the preview and explicitly deciding to submit it.
+- Codes that end in `_outcome_unknown` mean that Hilan may have stored the write: it did not answer clearly, and reading the day back did not prove it. Check `attendance status` (or `attendance errors` after `resolve`) before you submit again.
 - Bulk flows such as `attendance auto-fill` stay capped unless you raise the limit explicitly.
 - CAPTCHA challenges must be solved manually in the browser.
 

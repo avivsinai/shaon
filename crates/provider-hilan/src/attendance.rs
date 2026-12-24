@@ -9,7 +9,9 @@ use jiff::{
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 
-use crate::client::{format_form_fields_for_display, shift_month, HilanClient};
+use crate::client::{
+    format_form_fields_for_display, shift_month, HilanClient, WriteOutcomeUnknown,
+};
 
 // Pre-compiled scraper selectors. Building a Selector allocates, so cache the
 // constant-string ones at module scope to keep hot parsing paths allocation-free.
@@ -122,17 +124,6 @@ pub(crate) struct CalendarExistingReport {
     pub is_absence: bool,
     pub report_date_iso_utc: String,
 }
-
-#[derive(Debug)]
-pub(crate) struct AttendanceSubmitOutcomeUnknown(String);
-
-impl std::fmt::Display for AttendanceSubmitOutcomeUnknown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "attendance submit outcome unknown: {}", self.0)
-    }
-}
-
-impl std::error::Error for AttendanceSubmitOutcomeUnknown {}
 
 // A row slot is reusable. Confirm the DOM control values against the unique
 // server record for the selected day before treating a save as committed.
@@ -2220,7 +2211,26 @@ pub async fn fix_error_day(
     error_type: &str,
     execute: bool,
 ) -> Result<SubmitPreview> {
-    fix_error_day_with_project(client, submit, None, report_id, error_type, execute).await
+    let preview =
+        fix_error_day_with_project(client, submit, None, report_id, error_type, execute).await?;
+    if execute {
+        // The wizard accepts a save it ignored, so success means that the error is gone.
+        let day = submit.date.strftime("%Y-%m-%d");
+        let tasks = crate::api::get_error_tasks(client).await.map_err(|err| {
+            WriteOutcomeUnknown(format!(
+                "could not check whether the error for {day} is gone: {err:#}"
+            ))
+        })?;
+        if tasks.iter().any(|task| {
+            task.date == submit.date && task.report_id == report_id && task.error_type == error_type
+        }) {
+            return Err(WriteOutcomeUnknown(format!(
+                "Hilan still lists the error for {day} after the save"
+            ))
+            .into());
+        }
+    }
+    Ok(preview)
 }
 
 pub(crate) async fn fix_error_day_with_project(
@@ -2508,7 +2518,7 @@ async fn replay_submit_with_fields(
     let payload_display = format_form_fields_for_display(&replay_fields, &override_refs);
 
     if execute {
-        let response = client
+        let reply = client
             .post_aspx_async_write(
                 url,
                 &replay_fields,
@@ -2517,15 +2527,26 @@ async fn replay_submit_with_fields(
                 &button_name,
                 false, // state-changing write — must NOT be retried
             )
-            .await
-            .with_context(|| format!("submit attendance form for {}", submit.date))?;
-        dump_debug_html(
-            &format!("submit-response-{}", submit.date.strftime("%Y-%m-%d")),
-            &response,
-        );
-        if let Some(message) = extract_submit_error_message(&response) {
-            bail!("Hilan rejected attendance submit: {message}");
-        }
+            .await;
+        let unanswered = match reply {
+            Ok(response) => {
+                dump_debug_html(
+                    &format!("submit-response-{}", submit.date.strftime("%Y-%m-%d")),
+                    &response,
+                );
+                if let Some(message) = extract_submit_error_message(&response) {
+                    bail!("Hilan rejected attendance submit: {message}");
+                }
+                None
+            }
+            // The calendar readback below can still settle an unanswered save.
+            Err(err) if page == SubmitPage::Calendar && err.is::<WriteOutcomeUnknown>() => {
+                Some(err)
+            }
+            Err(err) => {
+                return Err(err.context(format!("submit attendance form for {}", submit.date)))
+            }
+        };
         if page == SubmitPage::Calendar {
             let verify = async {
                 let (readback, _) = load_calendar_submit_form(client, url, submit.date).await?;
@@ -2543,7 +2564,11 @@ async fn replay_submit_with_fields(
             match verify {
                 Ok(project_id) => resolved_project_id = project_id.or(resolved_project_id),
                 Err(err) => {
-                    return Err(AttendanceSubmitOutcomeUnknown(format!("{err:#}")).into());
+                    let mut reason = format!("{err:#}");
+                    if let Some(unanswered) = unanswered {
+                        reason = format!("{unanswered:#}; readback: {reason}");
+                    }
+                    return Err(WriteOutcomeUnknown(reason).into());
                 }
             }
         }
@@ -3518,6 +3543,42 @@ mod tests {
             result.skipped[0].reason, "already_filled",
             "real parser must preserve reported duration-only days"
         );
+    }
+
+    #[tokio::test]
+    async fn untitled_leave_day_is_already_filled_for_auto_fill() {
+        let html = r#"
+            <table><tr><td class="calendarAbcenseDay" Days="9441" aria-label="6">
+            <table><tr><td class="dTS">6</td></tr><tr><td class="calendarMessageCell">
+            <div class="cDM">&nbsp;</div></td></tr></table></td></tr></table>
+        "#;
+        let month = Date::new(2025, 11, 1).unwrap();
+        let calendar = hr_core::MonthCalendar::from(MonthCalendar {
+            month,
+            employee_id: "460627".to_string(),
+            days: parse_calendar_html(html, month).expect("parse leave cell"),
+        });
+        let result = hr_core::use_cases::auto_fill(
+            &mut NoWriteProvider,
+            &calendar,
+            hr_core::use_cases::AutoFillOptions {
+                type_code: Some("0".to_string()),
+                type_display: "work day".to_string(),
+                hours: Some(("09:00".to_string(), "18:00".to_string())),
+                project: None,
+                include_weekends: false,
+                mode: hr_core::WriteMode::DryRun,
+                max_days: 5,
+                today: Date::new(2025, 11, 6).unwrap(),
+            },
+        )
+        .await
+        .expect("preview auto-fill");
+        assert_eq!(
+            result.summary.total_candidates, 0,
+            "auto-fill must not replace a leave day that overview counts as reported"
+        );
+        assert_eq!(result.skipped[0].reason, "already_filled");
     }
 
     struct NoWriteProvider;

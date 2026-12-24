@@ -107,8 +107,13 @@ impl PartialCommitStep {
     }
 }
 
+fn is_outcome_unknown(err: &anyhow::Error) -> bool {
+    // Partial deletes carry "delete outcome unknown" only in their text.
+    format!("{err:#}").contains("outcome unknown")
+}
+
 fn outcome_from_anyhow(err: &anyhow::Error) -> PartialCommitOutcome {
-    if err.to_string().contains("outcome unknown") {
+    if is_outcome_unknown(err) {
         PartialCommitOutcome::FailedOutcomeUnknown
     } else {
         PartialCommitOutcome::FailedRejected
@@ -275,11 +280,7 @@ impl HilanProvider {
             return Self::map_error(default_code, err);
         }
 
-        let unknown_outcome = err
-            .chain()
-            .any(|cause| cause.is::<crate::attendance::AttendanceSubmitOutcomeUnknown>());
-        let message = format!("{err:#}");
-        let code = if unknown_outcome || message.contains("outcome unknown") {
+        let code = if is_outcome_unknown(&err) {
             match default_code {
                 "attendance_submit_failed" => "attendance_submit_outcome_unknown",
                 "attendance_fix_failed" => "attendance_fix_outcome_unknown",
@@ -289,7 +290,7 @@ impl HilanProvider {
             default_code
         };
 
-        ProviderError::new(code, message)
+        ProviderError::new(code, format!("{err:#}"))
     }
 
     fn fix_strategy(error_type: &str, submit: &AttendanceSubmit) -> FixStrategy {
@@ -510,7 +511,7 @@ impl AttendanceProvider for HilanProvider {
                             PartialCommitStep::failed(
                                 "load_calendar_context",
                                 "reload the calendar submit context after clearing the error",
-                                outcome_from_anyhow(&err),
+                                PartialCommitOutcome::FailedRejected,
                             ),
                             &[
                                 PartialCommitStep::not_attempted(
@@ -879,7 +880,8 @@ mod tests {
 
     #[test]
     fn outcome_from_anyhow_recognises_outcome_unknown() {
-        let unknown = anyhow::anyhow!("async write outcome unknown: redirected to login");
+        let unknown = anyhow::anyhow!("async write outcome unknown: redirected to login")
+            .context("submit attendance form for 2026-04-10");
         let rejected = anyhow::anyhow!("Hilan rejected the submission");
 
         assert_eq!(

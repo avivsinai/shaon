@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - The `fill_missing` action in `attendance overview` and MCP `shaon_overview` now suggests auto-fill for the month, which writes only the missing days. It used to suggest a date range that also replaced reported days and deleted leave between them. In JSON, `month` and `dates` replace `from` and `to`; the CLI adds `command`, and MCP adds `tool` and, above the 10-day limit, `max_days`.
+- Auto-fill skips every day that `attendance overview` counts as reported. It used to replace leave days that Hilan shows without a type name, and delete the leave.
+- A save that Hilan does not answer (timeout, dropped connection, HTTP 5xx) is checked against the calendar and is reported as saved or as `attendance_submit_outcome_unknown`, which stops auto-fill. It used to be reported as failed.
+- `attendance resolve` and MCP `shaon_resolve` report success only after Hilan no longer lists the error; otherwise they fail with `attendance_fix_outcome_unknown`.
+- A master key that is missing or malformed for one run no longer deletes the saved session and its trusted-browser cookie, so the next run with the right key needs no new two-factor code.
+- MCP tools mark every failure with `isError: true`. They used to return the error object as a successful result.
+- `attendance auto-fill --execute` and MCP `shaon_auto_fill` fail with `auto_fill_days_failed` when a day is not saved, and list the saved and failed days in `details`. The CLI used to exit 0. A successful result no longer has `summary.failed`.
+- With `--json`, every failure that has an error code prints one `error` object with `code`, `message`, `retryable` and `details`. Only two-factor errors did; the others printed text on stderr.
+- `attendance errors`, `attendance overview`, MCP `shaon_errors` and `shaon_overview` have a `warnings` list that says when the fix lookup failed. The days used to look like errors without a fix.
 
 ## [0.14.11] - 2026-12-16
 ### Fixed
