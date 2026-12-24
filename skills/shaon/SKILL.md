@@ -46,7 +46,8 @@ shaon attendance report day 2026-09-03 --type regular --hours 09:00-17:30
 shaon attendance report day 2026-09-03 --type regular --hours 09:00-17:30 --execute
 ```
 
-Fill missing days with `shaon attendance auto-fill`, which skips reported days.
+`shaon attendance auto-fill` fills every missing day of the month and skips
+reported days. For only some missing days, use `shaon attendance report day`.
 `shaon attendance report range` replaces every work day in the range, including
 reported hours and leave. Use its `--help` before a range correction; resolve
 weekends, holidays, leave, and partial days instead of assuming identical work
