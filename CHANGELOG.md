@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Auto-fill skips every day that `attendance overview` counts as reported. It used to replace leave days that Hilan shows without a type name, and delete the leave.
 - A save that Hilan does not answer (timeout, dropped connection, HTTP 5xx) is checked against the calendar and is reported as saved or as `attendance_submit_outcome_unknown`, which stops auto-fill. It used to be reported as failed.
 - `attendance resolve` and MCP `shaon_resolve` report success only after Hilan no longer lists the error; otherwise they fail with `attendance_fix_outcome_unknown`.
+- A master key that is missing or malformed for one run no longer deletes the saved session and its trusted-browser cookie, so the next run with the right key needs no new two-factor code.
 
 ## [0.14.11] - 2026-12-16
 ### Fixed

@@ -444,7 +444,6 @@ impl HilanClient {
                         "stale or undecryptable cookie file {}, starting fresh: {e}",
                         cookie_path.display()
                     );
-                    let _ = fs::remove_file(&cookie_path);
                     cookie_store::CookieStore::default()
                 }
             }
@@ -3514,6 +3513,42 @@ mod tests {
         assert_eq!(err.code, "attendance_submit_outcome_unknown");
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_bad_master_key_keeps_the_saved_session() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("bad-master-key");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("SHAON_MASTER_KEY");
+        std::env::remove_var("SHAON_PASSWORD");
+        let client = build_test_client("http://127.0.0.1:1".to_string(), false);
+        let url = reqwest::Url::parse("https://acme.hilan.co.il/").unwrap();
+        for cookie in [
+            "trusted=browser; Max-Age=86400",
+            "session=one; Max-Age=86400",
+        ] {
+            client
+                .cookie_store
+                .lock()
+                .unwrap()
+                .parse(cookie, &url)
+                .unwrap();
+        }
+        client.save_cookies();
+        let config = client.config.clone();
+
+        std::env::set_var("SHAON_MASTER_KEY", "not-base64!");
+        let locked_out = HilanClient::new(config.clone()).map(|client| client.session_candidate);
+        std::env::remove_var("SHAON_MASTER_KEY");
+        let recovered = HilanClient::new(config).unwrap().session_candidate;
+        std::fs::remove_dir_all(home).unwrap();
+
+        assert!(!locked_out.unwrap());
+        assert!(
+            recovered,
+            "one run with a bad key must not delete the trusted-browser cookie"
+        );
     }
 
     #[allow(clippy::await_holding_lock)]
