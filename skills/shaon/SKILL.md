@@ -33,7 +33,7 @@ enough.
 - Run with `--execute` (or MCP `execute: true`) only after the user explicitly
   authorizes that concrete submission.
 - Never autonomously rerun a write with `--execute`.
-- After an ambiguous timeout or transport error, read back attendance state
+- After an error code that ends in `_outcome_unknown`, read back attendance state
   before proposing another submission.
 - CAPTCHA and attended login steps must be completed by the user.
 

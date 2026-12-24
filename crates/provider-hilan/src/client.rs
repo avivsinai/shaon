@@ -234,6 +234,18 @@ struct ResendSmsResponse {
     code: Option<i32>,
 }
 
+/// Hilan may have applied a state-changing request, but nothing it sent back proves it.
+#[derive(Debug)]
+pub(crate) struct WriteOutcomeUnknown(pub(crate) String);
+
+impl fmt::Display for WriteOutcomeUnknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "write outcome unknown: {}", self.0)
+    }
+}
+
+impl std::error::Error for WriteOutcomeUnknown {}
+
 fn strip_ansi_sequences(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -1474,26 +1486,8 @@ impl HilanClient {
         merged.insert("__EVENTARGUMENT".to_string(), String::new());
         merged.insert("__ASYNCPOST".to_string(), "true".to_string());
         merged.insert(script_manager.to_string(), sm_value);
-        let form_pairs: Vec<(String, String)> = merged.into_iter().collect();
-        let xsrf_token = extract_xsrf_token(&form_pairs);
-        let origin = self.base_url.clone();
-        let referer = url.to_string();
-
-        let response = self
-            .send_with_retry(&format!("POST {url} (async write)"), retryable, |c| {
-                apply_browser_async_headers(
-                    c.post(url).form(&form_pairs),
-                    origin.as_str(),
-                    referer.as_str(),
-                    xsrf_token.as_str(),
-                )
-            })
-            .await?;
-        if !response.status.is_success() {
-            bail!("POST {url} (async write) returned HTTP {}", response.status);
-        }
-        validate_async_write_response(&response.final_url, &response.body)?;
-        Ok(response.body)
+        self.send_async_write("async write", url, merged, retryable)
+            .await
     }
 
     /// POST an ASP.NET async event write with explicit `__EVENTTARGET` / `__EVENTARGUMENT`
@@ -1517,26 +1511,47 @@ impl HilanClient {
         merged.insert("__EVENTARGUMENT".to_string(), event_argument.to_string());
         merged.insert("__ASYNCPOST".to_string(), "true".to_string());
         merged.insert(script_manager.to_string(), script_manager_value.to_string());
-        let form_pairs: Vec<(String, String)> = merged.into_iter().collect();
+        self.send_async_write("async event write", url, merged, retryable)
+            .await
+    }
+
+    /// Non-retryable requests change state. Once one may have reached Hilan, only a
+    /// valid delta or an explicit rejection (4xx, error page) settles its result.
+    async fn send_async_write(
+        &mut self,
+        kind: &str,
+        url: &str,
+        fields: BTreeMap<String, String>,
+        retryable: bool,
+    ) -> Result<String> {
+        let form_pairs: Vec<(String, String)> = fields.into_iter().collect();
         let xsrf_token = extract_xsrf_token(&form_pairs);
         let origin = self.base_url.clone();
-        let referer = url.to_string();
+        let label = format!("POST {url} ({kind})");
 
         let response = self
-            .send_with_retry(&format!("POST {url} (async event write)"), retryable, |c| {
+            .send_with_retry(&label, retryable, |c| {
                 apply_browser_async_headers(
                     c.post(url).form(&form_pairs),
                     origin.as_str(),
-                    referer.as_str(),
+                    url,
                     xsrf_token.as_str(),
                 )
             })
-            .await?;
+            .await
+            .map_err(|err| {
+                if retryable || is_connect_error(&err) {
+                    err
+                } else {
+                    WriteOutcomeUnknown(format!("{err:#}")).into()
+                }
+            })?;
         if !response.status.is_success() {
-            bail!(
-                "POST {url} (async event write) returned HTTP {}",
-                response.status
-            );
+            let message = format!("{label} returned HTTP {}", response.status);
+            if retryable || response.status.is_client_error() {
+                bail!(message);
+            }
+            return Err(WriteOutcomeUnknown(message).into());
         }
         validate_async_write_response(&response.final_url, &response.body)?;
         Ok(response.body)
@@ -1675,19 +1690,23 @@ fn parse_aspx_delta_checked(delta: &str) -> Result<BTreeMap<(String, String), St
 }
 
 fn validate_async_write_response(final_url: &str, body: &str) -> Result<()> {
+    let unknown = |reason: String| -> Result<()> { Err(WriteOutcomeUnknown(reason).into()) };
+
     if is_login_path(final_url) {
-        bail!("async write outcome unknown: redirected to login or landing page ({final_url})");
+        return unknown(format!("redirected to login or landing page ({final_url})"));
     }
 
     let trimmed = body.trim_start();
     if looks_like_html_document(trimmed) {
-        bail!("async write outcome unknown: received HTML instead of ASP.NET delta");
+        return unknown("received HTML instead of ASP.NET delta".to_string());
     }
 
-    let entries = parse_aspx_delta_checked(trimmed)
-        .context("async write response was not a valid ASP.NET delta")?;
+    let entries = match parse_aspx_delta_checked(trimmed) {
+        Ok(entries) => entries,
+        Err(err) => return unknown(format!("response was not a valid ASP.NET delta: {err}")),
+    };
     if entries.is_empty() {
-        bail!("async write outcome unknown: received an empty ASP.NET delta");
+        return unknown("received an empty ASP.NET delta".to_string());
     }
 
     for ((entry_type, _), content) in &entries {
@@ -1700,7 +1719,7 @@ fn validate_async_write_response(final_url: &str, body: &str) -> Result<()> {
         if target.to_ascii_lowercase().contains("/error.aspx") {
             bail!("async write rejected by server: redirected to {target}");
         }
-        bail!("async write outcome unknown: redirected by ASP.NET delta to {target}");
+        return unknown(format!("redirected by ASP.NET delta to {target}"));
     }
 
     Ok(())
@@ -2094,6 +2113,13 @@ fn is_transient(err: &anyhow::Error) -> bool {
         }
     }
     false
+}
+
+/// Whether the request failed before a connection existed, so Hilan never received it.
+fn is_connect_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(reqwest::Error::is_connect)
 }
 
 /// Check whether an HTTP status code is a transient server error.
@@ -3487,6 +3513,112 @@ mod tests {
             .expect_err("mismatched saved exit must be unknown outcome");
         assert_eq!(err.code, "attendance_submit_outcome_unknown");
         handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn save_day_with_reply(
+        label: &str,
+        save_reply: Vec<u8>,
+        row_is_saved: bool,
+    ) -> std::result::Result<hr_core::WritePreview, hr_core::ProviderError> {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir(label);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let short_id = 27;
+        let unsaved = calendar_selection_delta_fragment(employee_id, date, short_id);
+        let readback = if row_is_saved {
+            saved_calendar_html(employee_id, date, short_id, None)
+        } else {
+            unsaved.clone()
+        };
+        let (base_url, handle, _) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &unsaved)]),
+            http_response(
+                &bootstrap_response(employee_id, short_id),
+                "application/json",
+            ),
+            save_reply,
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[("updatePanel", "calendarGrid", &readback)]),
+        ]);
+        let mut provider = HilanProvider::from_client(build_test_client(base_url.clone(), true));
+        let outcome = provider
+            .submit_day(&change_to_work_from_home(date), WriteMode::Execute)
+            .await;
+        // Release the server when the save stopped before the readback.
+        let address = base_url.trim_start_matches("http://");
+        while !handle.is_finished() {
+            let _ = std::net::TcpStream::connect(address);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+        outcome
+    }
+
+    #[tokio::test]
+    async fn unanswered_save_without_a_saved_row_has_an_unknown_outcome() {
+        let unavailable =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let err = save_day_with_reply("save-unanswered-unsaved", unavailable.to_vec(), false)
+            .await
+            .expect_err("no proof of the save");
+        assert_eq!(err.code, "attendance_submit_outcome_unknown", "{err}");
+    }
+
+    #[tokio::test]
+    async fn unanswered_save_with_a_saved_row_succeeds() {
+        let connection_dropped = Vec::new();
+        let outcome = save_day_with_reply("save-unanswered-saved", connection_dropped, true).await;
+        assert!(
+            outcome.as_ref().is_ok_and(|preview| preview.executed),
+            "the readback proves the save: {outcome:?}"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn error_wizard_fix_succeeds_only_when_the_error_task_is_gone() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("fix-wizard-readback");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let still_listed = r#"{"tasks":[{"link":"EmployeeErrorHandling.aspx?date=10/04/2026&reportId=missing-report&errorType=63"}]}"#;
+
+        for (tasks, expected) in [
+            (still_listed, Err("attendance_fix_outcome_unknown")),
+            (r#"{"tasks":[]}"#, Ok(true)),
+        ] {
+            let (base_url, handle, _) = spawn_test_server(vec![
+                http_response(
+                    &error_wizard_form_html(employee_id),
+                    "text/html; charset=utf-8",
+                ),
+                http_response(&bootstrap_response(employee_id, 27), "application/json"),
+                async_delta_response(&[("scriptStartupBlock", "ScriptContentNoTags", "")]),
+                http_response(tasks, "application/json"),
+            ]);
+            let mut provider = HilanProvider::from_client(build_test_client(base_url, true));
+            let mut change = change_to_work_from_home(date);
+            change.attendance_type_code = Some("0".to_string());
+            let outcome = provider
+                .fix_day(&missing_report_target(date), &change, WriteMode::Execute)
+                .await;
+            assert_eq!(
+                outcome
+                    .as_ref()
+                    .map(|preview| preview.executed)
+                    .map_err(|err| err.code.as_ref()),
+                expected,
+                "a fix is reported only after Hilan drops the error: {outcome:?}"
+            );
+            handle.join().unwrap();
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 

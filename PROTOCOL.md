@@ -181,6 +181,8 @@ POST /Hilannetv2/EmployeeErrorHandling.aspx?date={DD/MM/YYYY}&reportId=...&error
 ```
 Same form fields — `ManualEntry`, `ManualExit`, `Symbol.SymbolId`, `Comment`, `CompletionToStandard`, `btnSave` ("שמור וסגור").
 
+A valid delta does not prove that the wizard stored the fix. After the save, Shaon reads the home tasks again (`HHomeTasksApiapi/GetData`) and reports success only when the task with this date, `reportId` and `errorType` is gone. When a work-from-home fix continues on the calendar page, the calendar readback proves it instead.
+
 ---
 
 ## Attendance Types (Org Ontology)

@@ -256,6 +256,7 @@ An empty day can display a default work type. You can still specify the intended
 - Treat attendance writes as human-attested actions under your identity.
 - Write commands preview by default.
 - Use `--execute` in the CLI, or `execute: true` over MCP, only after reviewing the preview and explicitly deciding to submit it.
+- Codes that end in `_outcome_unknown` mean that Hilan may have stored the write: it did not answer clearly, and reading the day back did not prove it. Check `attendance status` (or `attendance errors` after `resolve`) before you submit again.
 - Bulk flows such as `attendance auto-fill` stay capped unless you raise the limit explicitly.
 - CAPTCHA challenges must be solved manually in the browser.
 
