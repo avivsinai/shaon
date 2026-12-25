@@ -2060,7 +2060,6 @@ fn decrypt_cookie_blob(key: &[u8; COOKIE_KEY_LEN], encrypted: &[u8]) -> Result<V
         .map_err(|e| anyhow!("decrypt cookie blob: {e}"))
 }
 
-/// Returns the first day of the month preceding `today`.
 pub(crate) fn shift_month(date: Date, months: i32) -> Result<Date, jiff::Error> {
     date.first_of_month()
         .checked_add(Span::new().try_months(months)?)

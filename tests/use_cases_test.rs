@@ -4,8 +4,8 @@ use shaon::core::{
     WriteDay, WriteMode, WritePreview,
 };
 use shaon::use_cases::{
-    auto_fill, build_overview, fill_range, fix_day as run_fix_day, AutoFillOptions,
-    FillRangeOptions, SuggestedActionPlan,
+    auto_fill, build_overview, fill_range, fix_day as run_fix_day, resolve_attendance_type,
+    AutoFillOptions, FillRangeOptions, SuggestedActionPlan,
 };
 use std::collections::BTreeMap;
 
@@ -174,7 +174,11 @@ impl AttendanceProvider for RecordingProvider {
     }
 
     async fn attendance_types(&mut self) -> Result<Vec<AttendanceType>, ProviderError> {
-        Ok(Vec::new())
+        Ok(vec![AttendanceType {
+            code: "120".to_string(),
+            name_he: String::new(),
+            name_en: Some("work from home".to_string()),
+        }])
     }
 
     async fn fix_targets(&mut self, _month: Date) -> Result<Vec<FixTarget>, ProviderError> {
@@ -208,6 +212,31 @@ impl AttendanceProvider for RecordingProvider {
             day: WriteDay::default(),
             provider_debug: None,
         })
+    }
+}
+
+#[tokio::test]
+async fn resolve_attendance_type_accepts_only_a_listed_type() {
+    let mut provider = RecordingProvider::new(MonthCalendar {
+        month: date(2026, 4, 1),
+        employee_id: "e-2".to_string(),
+        days: Vec::new(),
+    });
+
+    let listed = resolve_attendance_type(&mut provider, Some("120"))
+        .await
+        .expect("listed code")
+        .expect("a type");
+    assert_eq!(listed.code, "120");
+
+    for requested in ["999", ""] {
+        let result = resolve_attendance_type(&mut provider, Some(requested)).await;
+        assert_eq!(
+            result.as_ref().err().map(|err| &*err.code),
+            Some("unknown_attendance_type"),
+            "type {requested:?} is not in the list but gave {result:?}"
+        );
+        assert!(result.unwrap_err().message.contains("120"));
     }
 }
 
