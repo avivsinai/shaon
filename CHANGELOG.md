@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.15.0] - 2026-12-25
 ### Changed
 - Declare Rust 1.89.0 as the minimum supported version, required by the locked dependencies.
 - The CLI and the MCP server build their JSON from the same code. MCP `shaon_salary` shows 2 months by default, as `payroll salary` does; it showed 3.
@@ -37,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The preview of `attendance resolve` and MCP `shaon_resolve` for a missing report shows the name that Hilan gives to the type. It used to show "work from home" for type 120 in every organization.
 - `attendance report range --execute` and MCP `shaon_fill` with no day to write return `executed: true`, which agrees with `mode: "executed"`. They used to return `false`.
 - On Linux, `shaon auth`, the missing-password errors and the docs say that a reboot clears the stored login, and name the way to keep it: `SHAON_PASSWORD` with `SHAON_MASTER_KEY`.
+
 
 ## [0.14.11] - 2026-12-16
 ### Fixed
