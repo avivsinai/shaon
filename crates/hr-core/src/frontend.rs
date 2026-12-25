@@ -253,6 +253,9 @@ pub struct WriteResponse<'a> {
     pub executed: bool,
     pub employee_id: Option<&'a str>,
     pub days: Vec<&'a WriteDay>,
+    /// The days that a range left as they are, because they already have a report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<StatusDay>,
     /// The raw provider requests, only when the caller asks for them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_debug: Option<Vec<&'a serde_json::Value>>,
@@ -262,6 +265,7 @@ pub fn build_write_response<'a>(
     action: &'a str,
     mode: WriteMode,
     previews: &'a [WritePreview],
+    skipped: &[CalendarDay],
     with_provider_debug: bool,
 ) -> WriteResponse<'a> {
     WriteResponse {
@@ -276,6 +280,7 @@ pub fn build_write_response<'a>(
             .first()
             .and_then(|preview| preview.debug_field("employee_id")),
         days: previews.iter().map(|preview| &preview.day).collect(),
+        skipped: skipped.iter().map(status_day_from_calendar_day).collect(),
         provider_debug: with_provider_debug.then(|| {
             previews
                 .iter()
@@ -586,7 +591,7 @@ mod tests {
 
     #[test]
     fn an_executed_write_without_days_agrees_with_its_mode() {
-        let response = build_write_response("fill", WriteMode::Execute, &[], false);
+        let response = build_write_response("fill", WriteMode::Execute, &[], &[], false);
 
         assert_eq!((response.mode, response.executed), ("executed", true));
     }
@@ -610,6 +615,7 @@ mod tests {
                 "fill",
                 WriteMode::DryRun,
                 &previews,
+                &[],
                 verbose,
             ))
             .unwrap()

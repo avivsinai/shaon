@@ -1,8 +1,9 @@
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hr_core::{
-    frontend::*, use_cases, AttendanceChange, AttendanceProvider, PayslipProvider, ProviderError,
-    ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider, WriteMode, WritePreview,
+    frontend::*, use_cases, AttendanceChange, AttendanceProvider, CalendarDay, PayslipProvider,
+    ProviderError, ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider, WriteMode,
+    WritePreview,
 };
 use jiff::ZonedDateTime;
 use provider_hilan::{reports, Config, HilanProvider};
@@ -91,6 +92,10 @@ pub struct FillParam {
     pub r#type: Option<String>,
     #[schemars(description = "Project code or name (for tenants with project reporting)")]
     pub project: Option<String>,
+    #[schemars(
+        description = "Also replace days that already have a report, such as hours or leave (default: false, skip them). Set it only when the user asks to replace those reports."
+    )]
+    pub replace_reported: Option<bool>,
     #[schemars(
         description = "Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
@@ -256,8 +261,11 @@ fn write_result(
     action: &str,
     mode: WriteMode,
     previews: &[WritePreview],
+    skipped: &[CalendarDay],
 ) -> Result<serde_json::Value, ToolError> {
-    to_json_value(&build_write_response(action, mode, previews, false))
+    to_json_value(&build_write_response(
+        action, mode, previews, skipped, false,
+    ))
 }
 
 /// Read back a document the provider saved (0600, directory-aware) so it can also be returned inline.
@@ -367,7 +375,7 @@ impl ShaonMcpServer {
                 .submit_day(&change, mode)
                 .await
                 .map_err(ToolError::from)?;
-            write_result("clock_in", mode, &[preview])
+            write_result("clock_in", mode, &[preview], &[])
         })
         .await
     }
@@ -388,13 +396,13 @@ impl ShaonMcpServer {
                 .submit_day(&change, mode)
                 .await
                 .map_err(ToolError::from)?;
-            write_result("clock_out", mode, &[preview])
+            write_result("clock_out", mode, &[preview], &[])
         })
         .await
     }
 
     #[tool(
-        description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat). Returns `days`, one row per day to show the user before approval: date, type, entry, exit, project, and `replaces` (the reports that the write deletes or updates). Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
+        description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat), and days that already have a report unless replace_reported is true; `skipped` lists those with their current report. Returns `days`, one row per day to show the user before approval: date, type, entry, exit, project, and `replaces` (the reports that the write deletes or updates). Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
     async fn shaon_fill(&self, Parameters(req): Parameters<FillParam>) -> Result<String, String> {
         json_or_error(|| async {
@@ -408,7 +416,7 @@ impl ShaonMcpServer {
                     .await
                     .map_err(ToolError::from)?;
 
-            let previews = use_cases::fill_range(
+            let result = use_cases::fill_range(
                 &mut provider,
                 from,
                 to,
@@ -419,13 +427,14 @@ impl ShaonMcpServer {
                     hours: Some(hours),
                     project: req.project.clone(),
                     include_weekends: false,
+                    replace_reported: req.replace_reported.unwrap_or(false),
                     mode,
                 },
             )
             .await
             .map_err(ToolError::from)?;
 
-            write_result("fill", mode, &previews)
+            write_result("fill", mode, &result.previews, &result.skipped)
         })
         .await
     }
@@ -516,7 +525,7 @@ impl ShaonMcpServer {
             )
             .await
             .map_err(ToolError::from)?;
-            write_result("resolve", mode, &[preview])
+            write_result("resolve", mode, &[preview], &[])
         })
         .await
     }
@@ -762,6 +771,7 @@ mod tests {
             exit: exit.to_string(),
             r#type: None,
             project: None,
+            replace_reported: None,
             execute: None,
         };
         let results = [

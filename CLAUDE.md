@@ -83,6 +83,7 @@ Root `src/` is a compatibility facade re-exporting the workspace crates.
 - CLI requires `--execute` for live submission
 - MCP requires `execute: true` for live submission
 - `attendance report range` / `attendance auto-fill` skip Fri/Sat unless explicitly overridden
+- both skip days that already have a report, except range with `--replace-reported`
 - State-changing requests must not be retried automatically
 
 ## Documentation Maintenance

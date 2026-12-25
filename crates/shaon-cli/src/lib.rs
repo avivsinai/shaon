@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use hr_core::{
-    frontend::*, AttendanceChange, AttendanceProvider, DocumentDownload, PayslipProvider,
-    ProviderError, ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider,
+    frontend::*, AttendanceChange, AttendanceProvider, CalendarDay, DocumentDownload,
+    PayslipProvider, ProviderError, ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider,
     WriteMode as CoreWriteMode, WritePreview as CoreWritePreview,
 };
 use jiff::{civil::Date, ZonedDateTime};
@@ -167,6 +167,10 @@ struct AttendanceReportRangeArgs {
     /// Include Friday and Saturday (Israeli weekend) instead of skipping them
     #[arg(long)]
     include_weekends: bool,
+
+    /// Also replace days that already have a report, such as hours or leave, instead of skipping them
+    #[arg(long)]
+    replace_reported: bool,
 
     #[command(flatten)]
     write_mode: WriteMode,
@@ -943,7 +947,7 @@ async fn run_attendance_command(
             .await
             .map_err(provider_error)?;
             let mode = args.write_mode.provider_mode();
-            print_write("resolve", mode, &[preview], json, verbose)?;
+            print_write("resolve", mode, &[preview], &[], json, verbose)?;
         }
         AttendanceCommand::Types => {
             let mut provider = HilanProvider::from_client(client);
@@ -1008,7 +1012,7 @@ async fn run_attendance_report_command(
                 .await
                 .map_err(provider_error)?;
             let mode = args.write_mode.provider_mode();
-            print_write(action, mode, &[preview], json, verbose)?;
+            print_write(action, mode, &[preview], &[], json, verbose)?;
         }
         AttendanceReportCommand::Day(args) => {
             let date = parse_date(&args.day)?;
@@ -1024,7 +1028,7 @@ async fn run_attendance_report_command(
                 .await
                 .map_err(provider_error)?;
             let mode = args.write_mode.provider_mode();
-            print_write("report_day", mode, &[preview], json, verbose)?;
+            print_write("report_day", mode, &[preview], &[], json, verbose)?;
         }
         AttendanceReportCommand::Range(args) => {
             let (from_date, to_date) = parse_date_range(&args.from, &args.to)?;
@@ -1034,7 +1038,7 @@ async fn run_attendance_report_command(
                     .await
                     .map_err(provider_error)?
                     .map(|resolved| resolved.code);
-            let previews = use_cases::fill_range(
+            let result = use_cases::fill_range(
                 provider,
                 from_date,
                 to_date,
@@ -1043,6 +1047,7 @@ async fn run_attendance_report_command(
                     hours: hours_range,
                     project: args.project.clone(),
                     include_weekends: args.include_weekends,
+                    replace_reported: args.replace_reported,
                     mode: args.write_mode.provider_mode(),
                 },
             )
@@ -1050,7 +1055,14 @@ async fn run_attendance_report_command(
             .map_err(provider_error)?;
 
             let mode = args.write_mode.provider_mode();
-            print_write("fill", mode, &previews, json, verbose)?;
+            print_write(
+                "fill",
+                mode,
+                &result.previews,
+                &result.skipped,
+                json,
+                verbose,
+            )?;
         }
     }
 
@@ -1317,10 +1329,11 @@ fn print_write(
     action: &str,
     mode: CoreWriteMode,
     previews: &[CoreWritePreview],
+    skipped: &[CalendarDay],
     json: bool,
     verbose: bool,
 ) -> Result<()> {
-    let response = build_write_response(action, mode, previews, verbose);
+    let response = build_write_response(action, mode, previews, skipped, verbose);
     if json {
         return print_json(&response);
     }
@@ -1352,7 +1365,31 @@ fn print_write(
             }
         }
     }
+    if !skipped.is_empty() {
+        println!("Skipped, already reported (--replace-reported replaces them):");
+    }
+    for day in skipped {
+        println!("  {}", render_skipped_day(day));
+    }
     Ok(())
+}
+
+fn render_skipped_day(day: &CalendarDay) -> String {
+    let mut out = format!("{}: {}", day.date, use_cases::display_attendance_label(day));
+    for (label, value) in [
+        ("entry", &day.entry_time),
+        ("exit", &day.exit_time),
+        ("total hours", &day.total_hours),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!(", {label} {value}"));
+        }
+    }
+    if day.has_error {
+        let message = day.error_message.as_deref().unwrap_or("has an error");
+        out.push_str(&format!(", {message}"));
+    }
+    out
 }
 
 fn render_write_day(day: &hr_core::WriteDay) -> String {
@@ -1983,7 +2020,11 @@ mod tests {
         async fn attendance_types(
             &mut self,
         ) -> std::result::Result<Vec<AttendanceType>, ProviderError> {
-            Ok(Vec::new())
+            Ok(vec![AttendanceType {
+                code: "0".to_string(),
+                name_he: String::new(),
+                name_en: Some("work day".to_string()),
+            }])
         }
 
         async fn fix_targets(
@@ -2120,6 +2161,37 @@ mod tests {
         let details = err.details.expect("progress");
         assert_eq!(details["failed_days"][0]["date"], "2026-11-02 Mon");
         assert_eq!(details["completed_days"][0]["date"], "2026-11-26 Thu");
+    }
+
+    #[tokio::test]
+    async fn report_range_replaces_reported_days_only_on_request() {
+        let range = "shaon attendance report range --from 2026-11-01 --to 2026-11-12 --type 0";
+        for (flag, expected) in [
+            ("--execute", vec![2]),
+            (
+                "--execute --replace-reported",
+                vec![1, 2, 3, 4, 5, 8, 9, 10, 11, 12],
+            ),
+        ] {
+            let mut provider = NovemberProvider {
+                missing: vec![2],
+                ..Default::default()
+            };
+            let command =
+                Cli::try_parse_from(format!("{range} {flag}").split(' ')).map(|cli| cli.command);
+            let Ok(Commands::Attendance {
+                command: AttendanceCommand::Report { command },
+            }) = command
+            else {
+                panic!("unexpected command shape: {command:?}");
+            };
+
+            run_attendance_report_command(command, &mut provider, true, false)
+                .await
+                .expect("report range");
+
+            assert_eq!(provider.written, expected, "days written with {flag}");
+        }
     }
 
     #[tokio::test]

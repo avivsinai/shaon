@@ -1,6 +1,6 @@
 use jiff::{civil::Date, ToSpan};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     AbsenceProvider, AbsenceSymbol, AttendanceChange, AttendanceProvider, AttendanceType,
@@ -66,7 +66,16 @@ pub struct FillRangeOptions {
     pub hours: Option<(String, String)>,
     pub project: Option<String>,
     pub include_weekends: bool,
+    /// Also write the days that already have a report. Without it, they are skipped.
+    pub replace_reported: bool,
     pub mode: WriteMode,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillRangeResult {
+    pub previews: Vec<WritePreview>,
+    /// The days left as they are, because they already have a report.
+    pub skipped: Vec<CalendarDay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,12 +275,43 @@ async fn preflight_and_pin_project<P: AttendanceProvider>(
     }
 }
 
+/// Split `dates` into the days to write and the days that the calendar shows as reported.
+async fn split_reported_days<P: AttendanceProvider>(
+    provider: &mut P,
+    dates: Vec<Date>,
+) -> Result<(Vec<Date>, Vec<CalendarDay>), ProviderError> {
+    let months: BTreeSet<Date> = dates.iter().map(|date| date.first_of_month()).collect();
+    let mut calendar = BTreeMap::new();
+    for month in months {
+        let days = provider.month_calendar(month).await?.days;
+        calendar.extend(days.into_iter().map(|day| (day.date, day)));
+    }
+
+    let mut unreported = Vec::new();
+    let mut reported = Vec::new();
+    for date in dates {
+        match calendar.remove(&date) {
+            Some(day) if day.is_reported() || is_day_partial(&day) => reported.push(day),
+            Some(_) => unreported.push(date),
+            None => {
+                return Err(ProviderError::new(
+                    "calendar_day_missing",
+                    format!(
+                        "The calendar does not list {date}, so it is not known whether the day has a report. Nothing was written."
+                    ),
+                ))
+            }
+        }
+    }
+    Ok((unreported, reported))
+}
+
 pub async fn fill_range<P: AttendanceProvider>(
     provider: &mut P,
     from: Date,
     to: Date,
     options: FillRangeOptions,
-) -> Result<Vec<WritePreview>, ProviderError> {
+) -> Result<FillRangeResult, ProviderError> {
     if from > to {
         return Err(ProviderError::new(
             "invalid_fill_range",
@@ -291,6 +331,11 @@ pub async fn fill_range<P: AttendanceProvider>(
         .take_while(|date| *date <= to)
         .filter(|current| options.include_weekends || !crate::is_weekend(*current))
         .collect();
+    let (dates, skipped) = if options.replace_reported {
+        (dates, Vec::new())
+    } else {
+        split_reported_days(provider, dates).await?
+    };
 
     if matches!(options.mode, WriteMode::DryRun) && options.project.is_some() {
         let mut previews = Vec::new();
@@ -326,7 +371,7 @@ pub async fn fill_range<P: AttendanceProvider>(
             }
             previews.push(preview);
         }
-        return Ok(previews);
+        return Ok(FillRangeResult { previews, skipped });
     }
 
     let (effective_project, exact_id_only) = match (options.mode, options.project.as_deref()) {
@@ -397,7 +442,7 @@ pub async fn fill_range<P: AttendanceProvider>(
         }
     }
 
-    Ok(previews)
+    Ok(FillRangeResult { previews, skipped })
 }
 
 pub async fn fix_day<P: AttendanceProvider>(

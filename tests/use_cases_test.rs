@@ -1,7 +1,7 @@
 use jiff::civil::{date, Date};
 use shaon::core::{
-    AttendanceChange, AttendanceProvider, AttendanceType, FixTarget, MonthCalendar, ProviderError,
-    WriteDay, WriteMode, WritePreview,
+    AttendanceChange, AttendanceProvider, AttendanceSource, AttendanceType, FixTarget,
+    MonthCalendar, ProviderError, WriteDay, WriteMode, WritePreview,
 };
 use shaon::use_cases::{
     auto_fill, build_overview, fill_range, fix_day as run_fix_day, resolve_attendance_type,
@@ -242,29 +242,50 @@ async fn resolve_attendance_type_accepts_only_a_listed_type() {
 
 #[tokio::test]
 async fn fill_range_submits_each_non_weekend_day_via_provider() {
+    let day = |date: Date, source| shaon::core::CalendarDay {
+        date,
+        day_name: String::new(),
+        has_error: false,
+        error_message: None,
+        entry_time: None,
+        exit_time: None,
+        attendance_type: None,
+        total_hours: None,
+        source,
+    };
+    let vacation = shaon::core::CalendarDay {
+        attendance_type: Some("vacation".to_string()),
+        ..day(date(2026, 4, 13), AttendanceSource::UserReported)
+    };
     let calendar = MonthCalendar {
         month: Date::new(2026, 4, 1).unwrap(),
         employee_id: "e-2".to_string(),
-        days: Vec::new(),
+        days: vec![
+            day(date(2026, 4, 9), AttendanceSource::Unreported),
+            day(date(2026, 4, 12), AttendanceSource::SystemAutoFill),
+            vacation.clone(),
+        ],
     };
     let mut provider = RecordingProvider::new(calendar);
 
-    let previews = fill_range(
+    let result = fill_range(
         &mut provider,
         Date::new(2026, 4, 9).unwrap(),
-        Date::new(2026, 4, 12).unwrap(),
+        Date::new(2026, 4, 13).unwrap(),
         FillRangeOptions {
             attendance_type_code: None,
             hours: Some(("09:00".to_string(), "18:00".to_string())),
             project: None,
             include_weekends: false,
+            replace_reported: false,
             mode: WriteMode::DryRun,
         },
     )
     .await
     .expect("fill range");
 
-    assert_eq!(previews.len(), 2);
+    assert_eq!(result.previews.len(), 2);
+    assert_eq!(result.skipped, [vacation]);
     assert_eq!(provider.submissions.len(), 2);
     assert_eq!(
         provider.submissions[0].0.date,
@@ -310,6 +331,7 @@ async fn fill_range_keeps_sunday_and_skips_friday_and_saturday_across_years() {
                 hours: None,
                 project: None,
                 include_weekends: false,
+                replace_reported: true,
                 mode: WriteMode::DryRun,
             },
         )
@@ -1072,6 +1094,7 @@ async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_o
             hours: Some(("09:00".to_string(), "18:00".to_string())),
             project: Some("alpha".to_string()),
             include_weekends: false,
+            replace_reported: true,
             mode: WriteMode::Execute,
         },
     )
@@ -1103,6 +1126,7 @@ async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_o
             hours: Some(("09:00".to_string(), "18:00".to_string())),
             project: Some("alpha".to_string()),
             include_weekends: false,
+            replace_reported: true,
             mode: WriteMode::Execute,
         },
     )
@@ -1141,6 +1165,7 @@ async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_o
             hours: Some(("09:00".to_string(), "18:00".to_string())),
             project: Some("alpha".to_string()),
             include_weekends: false,
+            replace_reported: true,
             mode: WriteMode::DryRun,
         },
     )
