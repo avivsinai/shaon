@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `attendance auto-fill --execute` and MCP `shaon_auto_fill` fail with `auto_fill_days_failed` when a day is not saved, and list the saved and failed days in `details`. The CLI used to exit 0. A successful result no longer has `summary.failed`.
 - With `--json`, every failure that has an error code prints one `error` object with `code`, `message`, `retryable` and `details`. Only two-factor errors did; the others printed text on stderr.
 - `attendance errors`, `attendance overview`, MCP `shaon_errors` and `shaon_overview` have a `warnings` list that says when the fix lookup failed. The days used to look like errors without a fix.
+- On Linux, `shaon auth`, the missing-password errors and the docs say that a reboot clears the stored login, and name the way to keep it: `SHAON_PASSWORD` with `SHAON_MASTER_KEY`.
 
 ## [0.14.11] - 2026-12-16
 ### Fixed
@@ -336,7 +337,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
-- Credentials in OS keychain (macOS Keychain, Linux Secret Service)
+- Credentials in OS keychain (macOS Keychain, Linux kernel keyring, which a reboot clears)
 - Session cookies encrypted at rest (AES-256-GCM)
 - Native-TLS eliminated (rustls-only)
 - Subdomain validation prevents URL manipulation

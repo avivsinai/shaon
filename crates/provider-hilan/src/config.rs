@@ -73,6 +73,13 @@ pub struct Config {
     pub payslip_format: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+const LOGIN_LIFETIME: &str = " On Linux this is the kernel keyring, which a reboot clears. \
+    For a login that survives a reboot, set SHAON_PASSWORD and SHAON_MASTER_KEY \
+    (32 random bytes in base64).";
+#[cfg(not(target_os = "linux"))]
+const LOGIN_LIFETIME: &str = "";
+
 pub struct PendingStoredCredentials {
     config: Config,
     password: String,
@@ -87,7 +94,7 @@ impl PendingStoredCredentials {
     pub fn commit(self) -> Result<Config> {
         self.config
             .store_credentials(&self.password, &self.local_master_key)?;
-        eprintln!("Credentials stored in OS keychain.");
+        eprintln!("Credentials stored in OS keychain.{LOGIN_LIFETIME}");
 
         Ok(self.config.clone())
     }
@@ -153,7 +160,9 @@ impl Config {
             );
         }
 
-        bail!("No password found. Run `shaon auth` or set SHAON_PASSWORD for headless use")
+        bail!(
+            "No password found. Run `shaon auth` or set SHAON_PASSWORD for headless use.{LOGIN_LIFETIME}"
+        )
     }
 
     pub fn get_local_master_key(&self) -> Result<[u8; LOCAL_MASTER_KEY_LEN]> {
@@ -164,7 +173,9 @@ impl Config {
         match self.load_stored_credentials()? {
             Some(credentials) => credentials.decode_local_master_key(),
             None => {
-                bail!("No local master key found. Set SHAON_MASTER_KEY env var or run `shaon auth`")
+                bail!(
+                    "No local master key found. Set SHAON_MASTER_KEY env var or run `shaon auth`.{LOGIN_LIFETIME}"
+                )
             }
         }
     }
@@ -386,7 +397,9 @@ fn print_setup_instructions(path: &Path) {
         "  username  = \"YOUR_EMPLOYEE_ID\"   # e.g. \"27\" — the ID you use to log in to Hilan"
     );
     eprintln!();
-    eprintln!("Then run `shaon auth` to store your credentials in the OS keychain.");
+    eprintln!(
+        "Then run `shaon auth` to store your credentials in the OS keychain.{LOGIN_LIFETIME}"
+    );
     eprintln!();
     eprintln!("Optional fields:");
     eprintln!("  payslip_folder = \"/path/to/payslips\"");

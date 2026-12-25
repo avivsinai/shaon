@@ -105,7 +105,7 @@ When possible, document stable concepts instead of fragile counts.
 
 ## Credentials and macOS Notes
 
-- Passwords live in the OS keychain by default (`shaon-cli` service in release builds, `shaon-cli-dev` in debug builds)
+- Passwords live in the OS keychain by default (`shaon-cli` service in release builds, `shaon-cli-dev` in debug builds); on Linux that is the kernel keyring, which a reboot clears
 - Agents never run a locally built binary against the owner's `shaon-cli` item; use `SHAON_PASSWORD` plus `SHAON_MASTER_KEY`, or credentials in `shaon-cli-dev`
 - Session cookies are encrypted at rest with AES-256-GCM
 - `SHAON_PASSWORD` and `SHAON_MASTER_KEY` are the headless / CI escape hatches

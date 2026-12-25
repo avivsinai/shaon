@@ -158,6 +158,8 @@ After upgrading from an old build, run `shaon logout` then `shaon auth` once wit
 
 `shaon logout` deletes the stored keychain credentials for the configured subdomain and username. It succeeds when no entry exists. It does not unset `SHAON_PASSWORD`, `SHAON_MASTER_KEY`, or other environment overrides.
 
+On Linux the credentials are stored in the kernel keyring (keyutils), not in a desktop keyring such as GNOME Keyring. A reboot clears them, and they can expire after a few days without use; then run `shaon auth` again. For a login that survives a reboot, set `SHAON_PASSWORD` and `SHAON_MASTER_KEY` (32 random bytes in base64, for example from `openssl rand -base64 32`; keep the same value) from a secret store that you control.
+
 If stored credentials are stale and you want a deterministic refresh prompt:
 
 ```bash

@@ -43,7 +43,7 @@ All three surfaces eventually go through `provider-hilan`, which implements the 
 ### 1. Config and Secrets
 
 - Non-secret config lives in `~/.shaon/config.toml`
-- Bundled credentials live in the OS keychain by default
+- Bundled credentials live in the OS keychain by default. On Linux that is the in-memory kernel keyring (keyutils), which a reboot clears
 - `SHAON_PASSWORD` and `SHAON_MASTER_KEY` bypass keychain access for CI and headless automation
 
 ### 2. Transport and Session
