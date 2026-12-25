@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     use_cases, AbsenceSymbol, AttendanceSource, AttendanceType, CalendarDay, Date, FixTarget,
-    MonthCalendar, ProviderError, ReportTable, SalarySummary,
+    MonthCalendar, ProviderError, ReportTable, SalarySummary, WriteDay, WriteMode, WritePreview,
 };
 
 /// Months that the salary summary shows unless the caller asks for another number.
@@ -243,6 +243,46 @@ pub struct ReportColumn {
 pub struct ReportRow {
     pub index: usize,
     pub cells: Vec<String>,
+}
+
+/// One row of facts for each day of a write, in a preview and after the write.
+#[derive(Serialize)]
+pub struct WriteResponse<'a> {
+    pub action: &'a str,
+    pub mode: &'static str,
+    pub executed: bool,
+    pub employee_id: Option<&'a str>,
+    pub days: Vec<&'a WriteDay>,
+    /// The raw provider requests, only when the caller asks for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_debug: Option<Vec<&'a serde_json::Value>>,
+}
+
+pub fn build_write_response<'a>(
+    action: &'a str,
+    mode: WriteMode,
+    previews: &'a [WritePreview],
+    with_provider_debug: bool,
+) -> WriteResponse<'a> {
+    WriteResponse {
+        action,
+        mode: if mode.should_execute() {
+            "executed"
+        } else {
+            "dry_run"
+        },
+        executed: !previews.is_empty() && previews.iter().all(|preview| preview.executed),
+        employee_id: previews
+            .first()
+            .and_then(|preview| preview.debug_field("employee_id")),
+        days: previews.iter().map(|preview| &preview.day).collect(),
+        provider_debug: with_provider_debug.then(|| {
+            previews
+                .iter()
+                .filter_map(|preview| preview.provider_debug.as_ref())
+                .collect()
+        }),
+    }
 }
 
 pub fn find_fix_target_for_date(
@@ -533,6 +573,54 @@ mod tests {
         assert_eq!(parse_month("2024-02").unwrap(), date(2024, 2, 1));
         assert_eq!(parse_date("2025-02-29").unwrap_err().code, "invalid_date");
         assert_eq!(parse_month("2024-13").unwrap_err().code, "invalid_month");
+    }
+
+    #[test]
+    fn a_write_response_has_the_raw_request_only_when_asked() {
+        let previews = [WritePreview {
+            executed: false,
+            summary: "dry run".to_string(),
+            day: WriteDay {
+                date: date(2026, 4, 9),
+                replaces: Some(Vec::new()),
+                ..Default::default()
+            },
+            provider_debug: Some(
+                serde_json::json!({"employee_id": "123", "payload_display": "__VIEWSTATE = x"}),
+            ),
+        }];
+        let response = |verbose| {
+            serde_json::to_value(build_write_response(
+                "fill",
+                WriteMode::DryRun,
+                &previews,
+                verbose,
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            response(false),
+            serde_json::json!({
+                "action": "fill",
+                "mode": "dry_run",
+                "executed": false,
+                "employee_id": "123",
+                "days": [{
+                    "date": "2026-04-09",
+                    "attendance_type_code": null,
+                    "attendance_type": null,
+                    "entry_time": null,
+                    "exit_time": null,
+                    "project": null,
+                    "replaces": [],
+                }],
+            })
+        );
+        assert_eq!(
+            response(true)["provider_debug"][0]["payload_display"],
+            "__VIEWSTATE = x"
+        );
     }
 
     fn sample_overview(targets: Vec<FixTarget>) -> use_cases::OverviewData {

@@ -29,7 +29,9 @@ attest the facts; neither inferred calendar events nor an agent's judgment is
 enough.
 
 - Reporting commands preview by default. Show the employee, date or range,
-  times, report type, and resulting action.
+  times, report type, and project from `days`, and every report in `replaces`:
+  `delete` removes it (for example leave), `update` overwrites it. When
+  `replaces` is null or a `note` is present, tell the user what is not known.
 - Run with `--execute` (or MCP `execute: true`) only after the user explicitly
   authorizes that concrete submission.
 - Never autonomously rerun a write with `--execute`.

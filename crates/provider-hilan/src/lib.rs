@@ -95,6 +95,7 @@ impl From<attendance::SubmitPreview> for WritePreview {
             } else {
                 "dry_run".to_string()
             },
+            day: value.day,
             provider_debug: Some(serde_json::json!({
                 "url": value.url,
                 "button_name": value.button_name,

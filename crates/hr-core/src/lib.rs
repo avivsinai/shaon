@@ -154,10 +154,46 @@ impl WriteMode {
     }
 }
 
+/// The facts to confirm before a write: the day as it will be, and what is there now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriteDay {
+    pub date: Date,
+    pub attendance_type_code: Option<String>,
+    pub attendance_type: Option<String>,
+    pub entry_time: Option<String>,
+    pub exit_time: Option<String>,
+    pub project: Option<String>,
+    /// The reports that the write deletes or updates. `None` when they are not known.
+    pub replaces: Option<Vec<ReplacedReport>>,
+    /// Why `replaces` is missing or can be incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceAction {
+    Delete,
+    Update,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplacedReport {
+    pub action: ReplaceAction,
+    pub attendance_type_code: Option<String>,
+    pub attendance_type: Option<String>,
+    /// The report covers a range of days, not only this day.
+    pub multi_day: bool,
+    pub entry_time: Option<String>,
+    pub exit_time: Option<String>,
+    pub project: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WritePreview {
     pub executed: bool,
     pub summary: String,
+    pub day: WriteDay,
     pub provider_debug: Option<serde_json::Value>,
 }
 

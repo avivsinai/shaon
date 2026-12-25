@@ -3,7 +3,7 @@ use shaon::core::{
     AbsenceProvider, AbsenceSymbol, AttendanceChange, AttendanceProvider, AttendanceType,
     CalendarDay, DocumentDownload, FixTarget, MonthCalendar, PayslipProvider, ProviderError,
     ReportProvider, ReportSpec, ReportTable, SalaryEntry, SalaryProvider, SalarySummary,
-    UserIdentity, WriteMode, WritePreview,
+    UserIdentity, WriteDay, WriteMode, WritePreview,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,7 @@ impl AttendanceProvider for DummyProvider {
         Ok(WritePreview {
             executed: matches!(mode, WriteMode::Execute),
             summary: "submit".to_string(),
+            day: WriteDay::default(),
             provider_debug: None,
         })
     }
@@ -83,6 +84,7 @@ impl AttendanceProvider for DummyProvider {
         Ok(WritePreview {
             executed: matches!(mode, WriteMode::Execute),
             summary: "fix".to_string(),
+            day: WriteDay::default(),
             provider_debug: None,
         })
     }

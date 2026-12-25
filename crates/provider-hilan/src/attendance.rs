@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use anyhow::{anyhow, bail, Context, Result};
 use hr_core::{
     frontend::is_time_pattern, AttendanceChange, AttendanceSource, CalendarDay, MonthCalendar,
+    ReplaceAction, ReplacedReport, WriteDay,
 };
 use jiff::{
     civil::{date, Date},
@@ -115,6 +116,7 @@ pub(crate) struct CalendarSubmitContext {
     pub reports: Vec<CalendarExistingReport>,
     pub picker_rows: std::collections::BTreeSet<String>,
     pub reports_verified: bool,
+    pub type_names: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +128,10 @@ pub(crate) struct CalendarExistingReport {
     pub symbol_name: Option<String>,
     pub is_absence: bool,
     pub report_date_iso_utc: String,
+    pub is_range: bool,
+    pub entry_time: Option<String>,
+    pub exit_time: Option<String>,
+    pub project_id: Option<String>,
 }
 
 // A row slot is reusable. Confirm the DOM control values against the unique
@@ -324,6 +330,7 @@ pub struct SubmitPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_project_id: Option<String>,
     pub executed: bool,
+    pub day: WriteDay,
 }
 
 /// Fetch and parse the attendance calendar for a given month.
@@ -1581,7 +1588,7 @@ pub(crate) async fn submit_day_with_context_and_project(
 
     match submit_result {
         Ok(preview) => Ok(compose_submit_preview_steps(
-            preview,
+            with_calendar_facts(preview, &context, &object_id),
             &steps,
             "apply the requested attendance via the calendar page",
         )),
@@ -1634,13 +1641,13 @@ pub(crate) async fn submit_day_with_context_and_project(
                     &row_name,
                     "שמירה",
                     execute,
-                    refreshed_context.fields,
+                    refreshed_context.fields.clone(),
                     SubmitPage::Calendar,
                 )
                 .await
                 .map_err(|err| with_delete_receipt(err, retry_deleted))?;
                 Ok(compose_submit_preview_steps(
-                    preview,
+                    with_calendar_facts(preview, &refreshed_context, &object_id),
                     &steps,
                     "apply the requested attendance via the calendar page",
                 ))
@@ -1650,6 +1657,70 @@ pub(crate) async fn submit_day_with_context_and_project(
         }
         Err(err) => Err(with_delete_receipt(err, deleted_count)),
     }
+}
+
+fn with_calendar_facts(
+    mut preview: SubmitPreview,
+    context: &CalendarSubmitContext,
+    object_id: &str,
+) -> SubmitPreview {
+    let day = &mut preview.day;
+    day.attendance_type = day
+        .attendance_type_code
+        .as_ref()
+        .and_then(|code| context.type_names.get(code).cloned());
+    day.replaces = Some(
+        context
+            .reports
+            .iter()
+            .filter(|report| object_id != EMPTY_OBJECT_ID && report.object_id == object_id)
+            .map(|report| replaced_report(context, report, ReplaceAction::Update))
+            .collect(),
+    );
+    if !context.reports_verified {
+        day.note = Some(
+            "Hilan's reports for this day could not be matched with certainty; what this write replaces can be wrong or incomplete.".to_string(),
+        );
+    }
+    preview
+}
+
+fn replaced_report(
+    context: &CalendarSubmitContext,
+    report: &CalendarExistingReport,
+    action: ReplaceAction,
+) -> ReplacedReport {
+    let project_key = format!(
+        "{}$cellOf_{FIELD_PROJECT}_{}$ctl00",
+        day_field_prefix(&context.employee_id, context.date),
+        extract_request_row_name(&report.row_name)
+    );
+    ReplacedReport {
+        action,
+        attendance_type_code: report.symbol_code.clone(),
+        attendance_type: report.symbol_name.clone(),
+        multi_day: report.is_range,
+        entry_time: report.entry_time.clone(),
+        exit_time: report.exit_time.clone(),
+        project: non_empty(context.fields.get(&project_key)).or_else(|| report.project_id.clone()),
+    }
+}
+
+fn non_empty(value: Option<&String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty()).cloned()
+}
+
+/// What all steps of one write replace, or `None` when no step knows it.
+pub(crate) fn replaced_by_steps<'a>(
+    steps: impl IntoIterator<Item = &'a SubmitPreview>,
+) -> Option<Vec<ReplacedReport>> {
+    steps
+        .into_iter()
+        .filter_map(|step| step.day.replaces.clone())
+        .reduce(|mut all, step| {
+            all.extend(step);
+            all
+        })
 }
 
 fn extract_request_row_name(delete_row_name: &str) -> &str {
@@ -1816,7 +1887,24 @@ pub(crate) async fn load_calendar_submit_context(
         reports,
         picker_rows,
         reports_verified,
+        type_names: attendance_type_names(&html),
     })
+}
+
+/// The type names that the selected day's own type lists show, by code.
+fn attendance_type_names(html: &str) -> BTreeMap<String, String> {
+    static TYPE_OPTIONS: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(r#"tr[id*="_EmployeeReports_row_"] select[name*="Symbol.SymbolId"] option"#)
+            .expect("valid selector")
+    });
+    Html::parse_document(html)
+        .select(&TYPE_OPTIONS)
+        .filter_map(|option| {
+            let name = option.text().collect::<String>().trim().to_string();
+            let code = option.value().attr("value")?;
+            (!code.is_empty() && !name.is_empty()).then(|| (code.to_string(), name))
+        })
+        .collect()
 }
 
 fn conflicting_absence_reports(
@@ -1896,6 +1984,15 @@ pub(crate) async fn delete_calendar_report(
         resolved_project: None,
         resolved_project_id: None,
         executed: execute,
+        day: WriteDay {
+            date: context.date,
+            replaces: Some(vec![replaced_report(
+                context,
+                report,
+                ReplaceAction::Delete,
+            )]),
+            ..Default::default()
+        },
     };
 
     if !execute {
@@ -1946,6 +2043,7 @@ pub(crate) async fn delete_calendar_report(
             reports,
             picker_rows,
             reports_verified,
+            type_names: context.type_names.clone(),
         },
         response_has_grid,
     ))
@@ -2135,12 +2233,12 @@ pub(crate) async fn fix_error_day_with_project(
     );
 
     client.ensure_authenticated().await?;
-    let (_html, fields) = client
+    let (html, fields) = client
         .get_aspx_form(&url)
         .await
         .with_context(|| format!("load form for {}", submit.date.strftime("%Y-%m-%d")))?;
 
-    replay_submit_with_fields(
+    let mut preview = replay_submit_with_fields(
         client,
         &url,
         submit,
@@ -2152,7 +2250,17 @@ pub(crate) async fn fix_error_day_with_project(
         fields,
         SubmitPage::ErrorWizard,
     )
-    .await
+    .await?;
+    let day = &mut preview.day;
+    day.attendance_type = day
+        .attendance_type_code
+        .as_ref()
+        .and_then(|code| attendance_type_names(&html).remove(code));
+    day.note = Some(
+        "The Hilan error form does not show which reports for this day the write replaces."
+            .to_string(),
+    );
+    Ok(preview)
 }
 
 async fn load_calendar_submit_form(
@@ -2332,7 +2440,7 @@ async fn replay_submit_with_fields(
         };
         resolved_project_name = Some(resolved.name.clone());
         resolved_project_id = Some(resolved.id.clone());
-        overrides.push((project_text_key, resolved.name));
+        overrides.push((project_text_key.clone(), resolved.name));
         overrides.push((project_value_key, resolved.id));
     }
 
@@ -2401,6 +2509,18 @@ async fn replay_submit_with_fields(
         .collect();
 
     let payload_display = format_form_fields_for_display(&replay_fields, &override_refs);
+    let posted = |key: &str| {
+        let changed = overrides.iter().rev().find(|(name, _)| name == key);
+        non_empty(changed.map(|(_, value)| value).or(replay_fields.get(key)))
+    };
+    let day = WriteDay {
+        date: submit.date,
+        attendance_type_code: posted(&type_key),
+        entry_time: posted(&entry_key),
+        exit_time: posted(&exit_key),
+        project: posted(&project_text_key),
+        ..Default::default()
+    };
 
     if execute {
         let reply = client
@@ -2468,6 +2588,7 @@ async fn replay_submit_with_fields(
         resolved_project: resolved_project_name,
         resolved_project_id,
         executed: execute,
+        day,
     })
 }
 
@@ -2521,6 +2642,12 @@ fn compose_submit_preview_steps(
     steps.push((final_label, &final_preview));
     let rendered = render_step_list(&steps);
     final_preview.payload_display = rendered;
+    final_preview.day.replaces = replaced_by_steps(
+        earlier_steps
+            .iter()
+            .map(|(_, step)| step)
+            .chain([&final_preview]),
+    );
     final_preview
 }
 
@@ -2672,6 +2799,10 @@ fn pair_calendar_reports(
                 .or_else(|| row.symbol.as_ref().and_then(|symbol| symbol.second.clone())),
             is_absence: dom_row.is_absence,
             report_date_iso_utc,
+            is_range: row.is_range,
+            entry_time: non_empty(dom_row.entry_time.as_ref()),
+            exit_time: non_empty(dom_row.exit_time.as_ref()),
+            project_id: dom_row.project_id,
         });
     }
 
@@ -3690,6 +3821,10 @@ mod tests {
             symbol_name: Some("type".to_string()),
             is_absence: false,
             report_date_iso_utc: "2026-04-09T21:00:00.000Z".to_string(),
+            is_range: false,
+            entry_time: None,
+            exit_time: None,
+            project_id: None,
         };
         let multi_same_type = CalendarSubmitContext {
             url: "https://example/cal".to_string(),
@@ -3705,6 +3840,7 @@ mod tests {
                 "row_0_1".to_string(),
             ]),
             reports_verified: true,
+            type_names: BTreeMap::new(),
         };
 
         let mut submit = AttendanceChange {
@@ -4092,6 +4228,7 @@ mod tests {
             fields: BTreeMap::new(),
             picker_rows: std::collections::BTreeSet::new(),
             reports_verified: true,
+            type_names: BTreeMap::new(),
             reports: vec![
                 CalendarExistingReport {
                     object_id: "keep-match".to_string(),
@@ -4101,6 +4238,10 @@ mod tests {
                     symbol_name: Some("work from home".to_string()),
                     is_absence: true,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
                 CalendarExistingReport {
                     object_id: "delete-vacation".to_string(),
@@ -4110,6 +4251,10 @@ mod tests {
                     symbol_name: Some("vacation".to_string()),
                     is_absence: true,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
                 CalendarExistingReport {
                     object_id: "keep-non-absence".to_string(),
@@ -4119,6 +4264,10 @@ mod tests {
                     symbol_name: Some("work day".to_string()),
                     is_absence: false,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
                 CalendarExistingReport {
                     object_id: "delete-sick".to_string(),
@@ -4128,6 +4277,10 @@ mod tests {
                     symbol_name: Some("sick".to_string()),
                     is_absence: true,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
             ],
         };

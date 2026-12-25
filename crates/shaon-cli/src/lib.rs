@@ -30,7 +30,7 @@ use client::{
     about = "Shaon attendance & payslip CLI"
 )]
 struct Cli {
-    /// Enable verbose debug output
+    /// Enable verbose debug output; write previews also show the raw form payload
     #[arg(global = true, long, short = 'v')]
     verbose: bool,
 
@@ -48,7 +48,7 @@ struct Cli {
 
 #[derive(Args, Debug, Clone)]
 struct WriteMode {
-    /// Preview the payload without sending it (default behavior)
+    /// Preview the day and the reports it replaces, without sending (default behavior)
     #[arg(long)]
     dry_run: bool,
 
@@ -68,44 +68,6 @@ impl WriteMode {
 }
 
 const PAYSLIP_PASSWORD_WARNING: &str = "Sensitive: prints the current Hilan account password in plaintext to standard output. It does not recover historical passwords used for PDFs encrypted before a password change. Output may be captured by shells, terminals, logs, remote sessions, screenshots, and agent transcripts. Run only on a private interactive terminal you control.";
-
-#[derive(Serialize)]
-struct ProviderWriteOutput<'a> {
-    action: &'a str,
-    mode: &'a str,
-    executed: bool,
-    summary: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    button_name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    button_value: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    employee_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_display: Option<&'a str>,
-}
-
-impl<'a> ProviderWriteOutput<'a> {
-    fn new(action: &'a str, preview: &'a CoreWritePreview) -> Self {
-        Self {
-            action,
-            mode: if preview.executed {
-                "executed"
-            } else {
-                "dry_run"
-            },
-            executed: preview.executed,
-            summary: &preview.summary,
-            url: preview.debug_field("url"),
-            button_name: preview.debug_field("button_name"),
-            button_value: preview.debug_field("button_value"),
-            employee_id: preview.debug_field("employee_id"),
-            payload_display: preview.debug_field("payload_display"),
-        }
-    }
-}
 
 #[derive(Args, Debug, Clone)]
 struct AuthArgs {
@@ -482,7 +444,7 @@ pub async fn run() -> Result<()> {
         Commands::Logout => run_logout(config, json),
         Commands::Attendance { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
-            run_attendance_command(command, client, &subdomain, json).await
+            run_attendance_command(command, client, &subdomain, json, cli.verbose).await
         }
         Commands::Payroll { command } => {
             let client = provider_hilan::build_provider(config)?.into_inner();
@@ -869,6 +831,7 @@ async fn run_attendance_command(
     client: HilanClient,
     subdomain: &str,
     json: bool,
+    verbose: bool,
 ) -> Result<()> {
     match command {
         AttendanceCommand::Status(args) => {
@@ -904,7 +867,7 @@ async fn run_attendance_command(
         }
         AttendanceCommand::Report { command } => {
             let mut provider = HilanProvider::from_client(client);
-            run_attendance_report_command(command, &mut provider, json).await?;
+            run_attendance_report_command(command, &mut provider, json, verbose).await?;
         }
         AttendanceCommand::AutoFill(args) => {
             let month_date = parse_month_or_current(args.month.as_deref())?;
@@ -979,11 +942,8 @@ async fn run_attendance_command(
             )
             .await
             .map_err(provider_error)?;
-            if json {
-                print_json(&ProviderWriteOutput::new("resolve", &preview))?;
-            } else {
-                print_provider_preview("resolve", &preview);
-            }
+            let mode = args.write_mode.provider_mode();
+            print_write("resolve", mode, &[preview], json, verbose)?;
         }
         AttendanceCommand::Types => {
             let mut provider = HilanProvider::from_client(client);
@@ -1014,6 +974,7 @@ async fn run_attendance_report_command(
     command: AttendanceReportCommand,
     provider: &mut impl AttendanceProvider,
     json: bool,
+    verbose: bool,
 ) -> Result<()> {
     match command {
         AttendanceReportCommand::Today(args) => {
@@ -1036,24 +997,18 @@ async fn run_attendance_report_command(
             let time = now.strftime("%H:%M").to_string();
             let (action, change) = if args.r#in {
                 (
-                    "report-today-in",
+                    "clock_in",
                     AttendanceChange::clock_in(now.date(), type_code, time, args.project),
                 )
             } else {
-                (
-                    "report-today-out",
-                    AttendanceChange::clock_out(now.date(), time),
-                )
+                ("clock_out", AttendanceChange::clock_out(now.date(), time))
             };
             let preview = provider
                 .submit_day(&change, args.write_mode.provider_mode())
                 .await
                 .map_err(provider_error)?;
-            if json {
-                print_json(&ProviderWriteOutput::new(action, &preview))?;
-            } else {
-                print_provider_preview(action, &preview);
-            }
+            let mode = args.write_mode.provider_mode();
+            print_write(action, mode, &[preview], json, verbose)?;
         }
         AttendanceReportCommand::Day(args) => {
             let date = parse_date(&args.day)?;
@@ -1068,11 +1023,8 @@ async fn run_attendance_report_command(
                 .submit_day(&change, args.write_mode.provider_mode())
                 .await
                 .map_err(provider_error)?;
-            if json {
-                print_json(&ProviderWriteOutput::new("report-day", &preview))?;
-            } else {
-                print_provider_preview("report-day", &preview);
-            }
+            let mode = args.write_mode.provider_mode();
+            print_write("report_day", mode, &[preview], json, verbose)?;
         }
         AttendanceReportCommand::Range(args) => {
             let (from_date, to_date) = parse_date_range(&args.from, &args.to)?;
@@ -1097,17 +1049,8 @@ async fn run_attendance_report_command(
             .await
             .map_err(provider_error)?;
 
-            if json {
-                let outputs: Vec<ProviderWriteOutput<'_>> = previews
-                    .iter()
-                    .map(|preview| ProviderWriteOutput::new("report-range", preview))
-                    .collect();
-                print_json(&outputs)?;
-            } else {
-                for preview in &previews {
-                    print_provider_preview("report-range", preview);
-                }
-            }
+            let mode = args.write_mode.provider_mode();
+            print_write("fill", mode, &previews, json, verbose)?;
         }
     }
 
@@ -1370,30 +1313,113 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn print_provider_preview(action: &str, preview: &CoreWritePreview) {
-    let mode = if preview.executed {
+fn print_write(
+    action: &str,
+    mode: CoreWriteMode,
+    previews: &[CoreWritePreview],
+    json: bool,
+    verbose: bool,
+) -> Result<()> {
+    let response = build_write_response(action, mode, previews, verbose);
+    if json {
+        return print_json(&response);
+    }
+
+    let tag = if mode.should_execute() {
         "EXECUTED"
     } else {
         "DRY RUN"
     };
-    println!("{action} [{mode}]");
-    if let Some(url) = preview.debug_field("url") {
-        println!("Target URL: {url}");
-    }
-    if let Some(employee_id) = preview.debug_field("employee_id") {
+    println!("{action} [{tag}]");
+    if let Some(employee_id) = response.employee_id {
         println!("Employee ID: {employee_id}");
     }
-    if let (Some(button_name), Some(button_value)) = (
-        preview.debug_field("button_name"),
-        preview.debug_field("button_value"),
-    ) {
-        println!("Button: {button_name} = {button_value}");
+    if previews.is_empty() {
+        println!("No days to report in this range.");
     }
-    if let Some(payload_display) = preview.debug_field("payload_display") {
-        println!("{payload_display}");
-    } else {
-        println!("{}", preview.summary);
+    for preview in previews {
+        print!("{}", render_write_day(&preview.day));
+        if verbose {
+            for (label, key) in [
+                ("Target URL: ", "url"),
+                ("Button: ", "button_name"),
+                ("Button value: ", "button_value"),
+                ("", "payload_display"),
+            ] {
+                if let Some(value) = preview.debug_field(key) {
+                    println!("{label}{value}");
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+fn render_write_day(day: &hr_core::WriteDay) -> String {
+    let facts = |code: &Option<String>,
+                 name: &Option<String>,
+                 entry: &Option<String>,
+                 exit: &Option<String>,
+                 project: &Option<String>| {
+        let kind = match (name, code) {
+            (Some(name), Some(code)) => format!("{name} ({code})"),
+            (Some(value), None) | (None, Some(value)) => value.clone(),
+            (None, None) => "no type".to_string(),
+        };
+        let time = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_string());
+        let project = project
+            .as_ref()
+            .map(|project| format!(", project {project}"))
+            .unwrap_or_default();
+        format!(
+            "{kind}, entry {}, exit {}{project}",
+            time(entry),
+            time(exit)
+        )
+    };
+
+    let mut out = format!(
+        "{}: {}\n",
+        day.date,
+        facts(
+            &day.attendance_type_code,
+            &day.attendance_type,
+            &day.entry_time,
+            &day.exit_time,
+            &day.project
+        )
+    );
+    match day.replaces.as_deref() {
+        None => out.push_str("  replaces: not known\n"),
+        Some([]) => out.push_str("  replaces: no report found\n"),
+        Some(reports) => {
+            for report in reports {
+                let action = match report.action {
+                    hr_core::ReplaceAction::Delete => "deletes",
+                    hr_core::ReplaceAction::Update => "updates",
+                };
+                let multi_day = if report.multi_day {
+                    ", a report for more than one day"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "  {action}: {}{multi_day}\n",
+                    facts(
+                        &report.attendance_type_code,
+                        &report.attendance_type,
+                        &report.entry_time,
+                        &report.exit_time,
+                        &report.project
+                    )
+                ));
+            }
+        }
+    }
+    if let Some(note) = &day.note {
+        out.push_str(&format!("  note: {note}\n"));
+    }
+    out
 }
 
 fn format_number(value: u64) -> String {
@@ -1986,6 +2012,7 @@ mod tests {
             Ok(CoreWritePreview {
                 executed: true,
                 summary: String::new(),
+                day: hr_core::WriteDay::default(),
                 provider_debug: None,
             })
         }
@@ -2117,13 +2144,41 @@ mod tests {
             panic!("unexpected command shape: {command:?}");
         };
 
-        let err = run_attendance_report_command(command, &mut provider, true)
+        let err = run_attendance_report_command(command, &mut provider, true, false)
             .await
             .expect_err("the provider rejects the day");
 
         assert_eq!(
             json_error(&err).expect("error envelope")["error"]["code"],
             "attendance_submit_failed"
+        );
+    }
+
+    #[test]
+    fn write_preview_text_names_the_leave_it_deletes() {
+        let day = hr_core::WriteDay {
+            date: Date::new(2026, 11, 8).unwrap(),
+            attendance_type_code: Some("0".to_string()),
+            attendance_type: Some("work day".to_string()),
+            entry_time: Some("09:00".to_string()),
+            exit_time: Some("18:00".to_string()),
+            project: Some("1001 - alpha".to_string()),
+            replaces: Some(vec![hr_core::ReplacedReport {
+                action: hr_core::ReplaceAction::Delete,
+                attendance_type_code: Some("481".to_string()),
+                attendance_type: Some("vacation".to_string()),
+                multi_day: true,
+                entry_time: None,
+                exit_time: None,
+                project: None,
+            }]),
+            note: None,
+        };
+
+        assert_eq!(
+            render_write_day(&day),
+            "2026-11-08: work day (0), entry 09:00, exit 18:00, project 1001 - alpha\n  \
+             deletes: vacation (481), entry none, exit none, a report for more than one day\n"
         );
     }
 

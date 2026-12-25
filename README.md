@@ -190,13 +190,14 @@ JSON contract notes for agents:
 - `suggested_actions` is a tagged union keyed by `kind`; action fields live at the top level rather than inside a generic `params` bag. `fill_missing` carries `month`, `count`, `dates`, the auto-fill `command` to run, the MCP `tool` that does the same, and `max_days` when more than 10 days are missing.
 - `shaon attendance overview --json --detailed` adds a top-level `days[]` array using the same schema as `attendance status --json`.
 - A failure that has an error code prints `{ "error": { code, message, retryable, details } }` on stdout under `--json`, and the command exits 1. MCP tools return the same object with `isError: true`. A malformed date, month or time is refused before any request, with `invalid_date`, `invalid_month`, `invalid_hours` or `invalid_time`. Failures without a code are plain text on stderr: missing or conflicting options, configuration errors, and failures of `auth`, `payroll payslip view` and `cache refresh` other than `two_factor_required`.
+- `attendance report` and `attendance resolve` print one object for a preview and for a write: `action`, `mode`, `executed`, `employee_id` and `days`. Each row of `days` has the day as it will be (`date`, `attendance_type_code`, `attendance_type`, `entry_time`, `exit_time`, `project`) and `replaces`, the reports that the write deletes or updates, with their type, times and project. `replaces: null` means that they are not known, and `note` says why. With `--verbose`, `provider_debug` adds the raw form payload; MCP never returns it.
 - `attendance auto-fill` continues after a day that Hilan rejects, and then fails with `auto_fill_days_failed`; `details` lists `completed_days` and `failed_days`.
 - `warnings` in `attendance errors` and `attendance overview` lists lookups that failed. With a `fix_targets_failed` warning, a null `fix_params` means unknown, not that the error has no fix.
 
 ### Report or fix attendance
 
 ```bash
-# Preview first
+# Preview first: each day shows its type, times and project, and the reports that the write replaces
 shaon attendance report day 2026-04-09 --type "regular" --hours 09:00-18:00
 shaon attendance resolve 2026-04-09 --type "regular" --hours 09:00-18:00
 shaon attendance auto-fill --month 2026-04 --type "work from home" --hours 09:00-18:00
@@ -231,7 +232,7 @@ shaon <command> --help
 
 ## MCP Server
 
-The tools return the same JSON as the CLI commands under `--json`, from the same code, and refuse the same bad arguments.
+The tools return the same JSON as the CLI commands under `--json`, from the same code, and refuse the same bad arguments. Only the payslip and Form 106 downloads have their own response.
 
 Start the server with:
 
@@ -262,7 +263,7 @@ An empty day can display a default work type. You can still specify the intended
 
 - Treat attendance writes as human-attested actions under your identity.
 - Write commands preview by default.
-- Use `--execute` in the CLI, or `execute: true` over MCP, only after reviewing the preview and explicitly deciding to submit it.
+- Use `--execute` in the CLI, or `execute: true` over MCP, only after reviewing the preview, including the reports in `replaces`, and explicitly deciding to submit it.
 - Codes that end in `_outcome_unknown` mean that Hilan may have stored the write: it did not answer clearly, and reading the day back did not prove it. Check `attendance status` (or `attendance errors` after `resolve`) before you submit again.
 - Bulk flows such as `attendance auto-fill` stay capped unless you raise the limit explicitly.
 - CAPTCHA challenges must be solved manually in the browser.

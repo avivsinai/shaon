@@ -4,7 +4,7 @@ use hr_core::{
     AbsenceProvider, AbsenceSymbol, AnnualDocumentDownload, AttendanceChange, AttendanceProvider,
     DocumentDownload, FixTarget, MonthCalendar, PayslipProvider, ProviderError, ReportProvider,
     ReportSpec, ReportTable, SalaryProvider, SalarySummary, TaxFormProvider, UserIdentity,
-    WriteMode, WritePreview,
+    WriteDay, WriteMode, WritePreview,
 };
 use jiff::civil::Date;
 use serde::Serialize;
@@ -23,7 +23,9 @@ pub struct HilanProvider {
 
 const MISSING_REPORT_ERROR_TYPE: &str = "63";
 const WORK_FROM_HOME_TYPE_CODE: &str = "120";
+const WORK_FROM_HOME_TYPE_NAME: &str = "work from home";
 const WORK_DAY_TYPE_CODE: &str = "0";
+const WIZARD_THEN_CALENDAR_NOTE: &str = "the follow-up calendar delete/apply steps depend on the post-clear Hilan state and are determined only during --execute.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixStrategy {
@@ -296,8 +298,9 @@ impl HilanProvider {
     fn preview_with_steps(
         steps: &[(&'static str, attendance::SubmitPreview)],
         action: &str,
-        date: Date,
+        change: &AttendanceChange,
     ) -> WritePreview {
+        let date = change.date;
         let final_step = &steps[steps.len() - 1].1;
         let step_refs: Vec<(&str, &attendance::SubmitPreview)> = steps
             .iter()
@@ -305,7 +308,23 @@ impl HilanProvider {
             .collect();
         let payload_display = attendance::render_step_list(&step_refs);
 
+        // The wizard step posts a work day; the write ends with the requested type.
+        let applied = &steps
+            .iter()
+            .rfind(|(_, step)| step.day.attendance_type_code.is_some())
+            .unwrap_or(&steps[steps.len() - 1])
+            .1
+            .day;
+        let day = WriteDay {
+            attendance_type_code: change.attendance_type_code.clone(),
+            attendance_type: Some(WORK_FROM_HOME_TYPE_NAME.to_string()),
+            replaces: attendance::replaced_by_steps(steps.iter().map(|(_, step)| step)),
+            note: final_step.day.note.clone(),
+            ..applied.clone()
+        };
+
         WritePreview {
+            day,
             executed: final_step.executed,
             summary: if final_step.executed {
                 format!("{action} {}", date.strftime("%Y-%m-%d"))
@@ -453,14 +472,15 @@ impl AttendanceProvider for HilanProvider {
                 .map_err(|err| Self::attendance_write_error("attendance_fix_failed", err))?;
 
                 if !mode.should_execute() {
-                    clear_preview.payload_display.push_str(
-                        "\n\nNote: the follow-up calendar delete/apply steps depend on the post-clear Hilan state and are determined only during --execute.",
-                    );
+                    clear_preview
+                        .payload_display
+                        .push_str(&format!("\n\nNote: {WIZARD_THEN_CALENDAR_NOTE}"));
+                    clear_preview.day.note = Some(WIZARD_THEN_CALENDAR_NOTE.to_string());
                     let steps = [("clear the Hilan error via the error wizard", clear_preview)];
                     return Ok(Self::preview_with_steps(
                         &steps,
                         "fixed attendance error for",
-                        change.date,
+                        change,
                     ));
                 }
 
@@ -650,7 +670,7 @@ impl AttendanceProvider for HilanProvider {
                 Ok(Self::preview_with_steps(
                     &steps,
                     "fixed attendance error for",
-                    change.date,
+                    change,
                 ))
             }
         }
@@ -952,6 +972,7 @@ mod tests {
             resolved_project: None,
             resolved_project_id: None,
             executed: true,
+            day: WriteDay::default(),
         };
 
         let step = PartialCommitStep::committed_from_preview(

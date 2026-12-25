@@ -4,7 +4,7 @@ use hr_core::{
     frontend::*, use_cases, AttendanceChange, AttendanceProvider, PayslipProvider, ProviderError,
     ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider, WriteMode, WritePreview,
 };
-use jiff::{civil::Date, ToSpan, ZonedDateTime};
+use jiff::ZonedDateTime;
 use provider_hilan::{reports, Config, HilanProvider};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -252,37 +252,12 @@ fn write_mode(execute: bool) -> WriteMode {
     }
 }
 
-fn fill_dates(from: Date, to: Date) -> Vec<Date> {
-    from.series(1.day())
-        .take_while(|date| *date <= to)
-        .filter(|date| !hr_core::is_weekend(*date))
-        .collect()
-}
-
-fn write_preview_json(action: &str, preview: &WritePreview) -> serde_json::Value {
-    serde_json::json!({
-        "action": action,
-        "executed": preview.executed,
-        "summary": preview.summary,
-        "url": preview.debug_field("url"),
-        "employee_id": preview.debug_field("employee_id"),
-        "button": {
-            "name": preview.debug_field("button_name"),
-            "value": preview.debug_field("button_value"),
-        },
-        "payload_display": preview.debug_field("payload_display"),
-    })
-}
-
-fn fill_result_json(date: Date, preview: &WritePreview) -> serde_json::Value {
-    let mut value = write_preview_json("fill_day", preview);
-    if let serde_json::Value::Object(ref mut object) = value {
-        object.insert(
-            "date".to_string(),
-            serde_json::json!(date.strftime("%Y-%m-%d").to_string()),
-        );
-    }
-    value
+fn write_result(
+    action: &str,
+    mode: WriteMode,
+    previews: &[WritePreview],
+) -> Result<serde_json::Value, ToolError> {
+    to_json_value(&build_write_response(action, mode, previews, false))
 }
 
 /// Read back a document the provider saved (0600, directory-aware) so it can also be returned inline.
@@ -380,6 +355,7 @@ impl ShaonMcpServer {
         Parameters(req): Parameters<ClockInParam>,
     ) -> Result<String, String> {
         json_or_error(|| async {
+            let mode = write_mode(req.execute.unwrap_or(false));
             let change = AttendanceChange::clock_in(
                 ZonedDateTime::now().date(),
                 None,
@@ -388,10 +364,10 @@ impl ShaonMcpServer {
             );
             let mut provider = new_provider().await?;
             let preview = provider
-                .submit_day(&change, write_mode(req.execute.unwrap_or(false)))
+                .submit_day(&change, mode)
                 .await
                 .map_err(ToolError::from)?;
-            Ok(write_preview_json("clock_in", &preview))
+            write_result("clock_in", mode, &[preview])
         })
         .await
     }
@@ -404,24 +380,25 @@ impl ShaonMcpServer {
         Parameters(req): Parameters<ClockOutParam>,
     ) -> Result<String, String> {
         json_or_error(|| async {
+            let mode = write_mode(req.execute.unwrap_or(false));
             let change =
                 AttendanceChange::clock_out(ZonedDateTime::now().date(), parse_time(&req.time)?);
             let mut provider = new_provider().await?;
             let preview = provider
-                .submit_day(&change, write_mode(req.execute.unwrap_or(false)))
+                .submit_day(&change, mode)
                 .await
                 .map_err(ToolError::from)?;
-            Ok(write_preview_json("clock_out", &preview))
+            write_result("clock_out", mode, &[preview])
         })
         .await
     }
 
     #[tool(
-        description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat). Returns one full server-generated preview object per processed day so a client can show the dry-run before approval. Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
+        description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat). Returns `days`, one row per day to show the user before approval: date, type, entry, exit, project, and `replaces` (the reports that the write deletes or updates). Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
     async fn shaon_fill(&self, Parameters(req): Parameters<FillParam>) -> Result<String, String> {
         json_or_error(|| async {
-            let execute = req.execute.unwrap_or(false);
+            let mode = write_mode(req.execute.unwrap_or(false));
             let (from, to) = parse_date_range(&req.from, &req.to)?;
             let hours = (parse_time(&req.entry)?, parse_time(&req.exit)?);
             let mut provider = new_provider().await?;
@@ -431,7 +408,6 @@ impl ShaonMcpServer {
                     .await
                     .map_err(ToolError::from)?;
 
-            let dates = fill_dates(from, to);
             let previews = use_cases::fill_range(
                 &mut provider,
                 from,
@@ -443,28 +419,13 @@ impl ShaonMcpServer {
                     hours: Some(hours),
                     project: req.project.clone(),
                     include_weekends: false,
-                    mode: write_mode(execute),
+                    mode,
                 },
             )
             .await
             .map_err(ToolError::from)?;
 
-            let results: Vec<serde_json::Value> = dates
-                .into_iter()
-                .zip(previews.iter())
-                .map(|(date, preview)| fill_result_json(date, preview))
-                .collect();
-
-            Ok(serde_json::json!({
-                "action": "fill",
-                "from": req.from,
-                "to": req.to,
-                "entry": req.entry,
-                "exit": req.exit,
-                "days_processed": results.len(),
-                "execute": execute,
-                "results": results,
-            }))
+            write_result("fill", mode, &previews)
         })
         .await
     }
@@ -533,6 +494,7 @@ impl ShaonMcpServer {
         Parameters(req): Parameters<ResolveParam>,
     ) -> Result<String, String> {
         json_or_error(|| async {
+            let mode = write_mode(req.execute.unwrap_or(false));
             let date = parse_date(&req.date)?;
             let month = date.first_of_month();
             let hours = req.hours.as_deref().map(parse_hours_range).transpose()?;
@@ -550,11 +512,11 @@ impl ShaonMcpServer {
                 type_code,
                 hours,
                 req.project.clone(),
-                write_mode(req.execute.unwrap_or(false)),
+                mode,
             )
             .await
             .map_err(ToolError::from)?;
-            Ok(write_preview_json("resolve", &preview))
+            write_result("resolve", mode, &[preview])
         })
         .await
     }
@@ -770,19 +732,6 @@ impl ServerHandler for ShaonMcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::civil::date;
-
-    #[test]
-    fn fill_dates_keeps_sunday_and_skips_friday_and_saturday_across_years() {
-        assert_eq!(
-            fill_dates(date(2026, 12, 31), date(2027, 1, 3)),
-            [date(2026, 12, 31), date(2027, 1, 3)],
-        );
-        assert_eq!(
-            fill_dates(date(9999, 12, 30), Date::MAX),
-            [date(9999, 12, 30)]
-        );
-    }
 
     #[tokio::test]
     async fn failed_tool_call_is_marked_as_an_error() {

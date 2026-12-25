@@ -109,7 +109,7 @@ Most attendance writes follow this pattern:
 1. load fresh page state
 2. resolve employee/bootstrap context
 3. build a minimal set of field overrides on top of the current form state
-4. preview the reconstructed payload
+4. preview the resulting day and the existing reports that the write deletes or updates, read from the same page state; the raw payload is for CLI `--verbose` only
 5. submit only when explicitly executing
 
 Some error-fix flows require multiple steps, for example clearing a Hilan error and then applying the desired calendar state. Those are implemented as explicit, ordered steps rather than implicit retries.

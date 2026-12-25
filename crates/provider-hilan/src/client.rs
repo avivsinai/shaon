@@ -4068,6 +4068,116 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn wizard_dry_run_shows_the_requested_type_and_what_is_unknown() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("wizard-dry-run-facts");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let (base_url, handle, _) = spawn_test_server(vec![
+            http_response(
+                &error_wizard_form_html(employee_id),
+                "text/html; charset=utf-8",
+            ),
+            http_response(&bootstrap_response(employee_id, 27), "application/json"),
+        ]);
+
+        let preview = HilanProvider::from_client(build_test_client(base_url, true))
+            .fix_day(
+                &missing_report_target(date),
+                &change_to_work_from_home(date),
+                WriteMode::DryRun,
+            )
+            .await
+            .expect("dry run");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+
+        let day = &serde_json::to_value(&preview).unwrap()["day"];
+        assert_eq!(
+            (&day["attendance_type_code"], &day["replaces"]),
+            (&serde_json::json!("120"), &serde_json::Value::Null),
+            "the wizard clears the error with type 0, but the write ends as work from home"
+        );
+        assert!(
+            day["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("only during --execute"),
+            "{day}"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn dry_run_over_a_leave_day_names_the_leave_it_deletes() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("dry-run-leave-day");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let entry_id = "ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualEntry_EmployeeReports_row_0_0_ManualEntry_EmployeeReports_row_0_0";
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, 27).replace(
+                    &format!(r#"id="{entry_id}""#),
+                    &format!(r#"id="{entry_id}" value="08:12""#),
+                ),
+            )]),
+            http_response(&bootstrap_response(employee_id, 27), "application/json"),
+        ]);
+
+        let preview = HilanProvider::from_client(build_test_client(base_url, true))
+            .submit_day(&change_to_work_from_home(date), WriteMode::DryRun)
+            .await
+            .expect("dry run");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&preview).unwrap()["day"],
+            serde_json::json!({
+                "date": "2026-04-10",
+                "attendance_type_code": "120",
+                "attendance_type": "work from home",
+                "entry_time": "09:00",
+                "exit_time": "18:00",
+                "project": null,
+                "replaces": [
+                    {
+                        "action": "delete",
+                        "attendance_type_code": "481",
+                        "attendance_type": "vacation",
+                        "multi_day": false,
+                        "entry_time": null,
+                        "exit_time": null,
+                        "project": null,
+                    },
+                    {
+                        "action": "update",
+                        "attendance_type_code": "0",
+                        "attendance_type": "work day",
+                        "multi_day": false,
+                        "entry_time": "08:12",
+                        "exit_time": null,
+                        "project": null,
+                    },
+                ],
+            }),
+            "the preview must name the leave that the write deletes"
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 3, "no extra page load");
+    }
+
     #[test]
     fn parse_aspx_delta_extracts_update_panels() {
         // Simplified ASP.NET delta format
