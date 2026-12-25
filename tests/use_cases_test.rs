@@ -257,6 +257,12 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
         attendance_type: Some("vacation".to_string()),
         ..day(date(2026, 4, 13), AttendanceSource::UserReported)
     };
+    // The month view shows only the error of a half-reported day, not its stored entry.
+    let missing_exit = shaon::core::CalendarDay {
+        has_error: true,
+        error_message: Some("missing exit".to_string()),
+        ..day(date(2026, 4, 14), AttendanceSource::Unreported)
+    };
     let calendar = MonthCalendar {
         month: Date::new(2026, 4, 1).unwrap(),
         employee_id: "e-2".to_string(),
@@ -264,6 +270,7 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
             day(date(2026, 4, 9), AttendanceSource::Unreported),
             day(date(2026, 4, 12), AttendanceSource::SystemAutoFill),
             vacation.clone(),
+            missing_exit.clone(),
         ],
     };
     let mut provider = RecordingProvider::new(calendar);
@@ -271,7 +278,7 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
     let result = fill_range(
         &mut provider,
         Date::new(2026, 4, 9).unwrap(),
-        Date::new(2026, 4, 13).unwrap(),
+        Date::new(2026, 4, 14).unwrap(),
         FillRangeOptions {
             attendance_type_code: None,
             hours: Some(("09:00".to_string(), "18:00".to_string())),
@@ -284,8 +291,8 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
     .await
     .expect("fill range");
 
+    assert_eq!(result.skipped, [vacation, missing_exit]);
     assert_eq!(result.previews.len(), 2);
-    assert_eq!(result.skipped, [vacation]);
     assert_eq!(provider.submissions.len(), 2);
     assert_eq!(
         provider.submissions[0].0.date,

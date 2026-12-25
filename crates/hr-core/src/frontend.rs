@@ -253,7 +253,7 @@ pub struct WriteResponse<'a> {
     pub executed: bool,
     pub employee_id: Option<&'a str>,
     pub days: Vec<&'a WriteDay>,
-    /// The days that a range left as they are: they have a report, or they are holidays.
+    /// The days that a range left as they are: holidays, and days that have a report or an error.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<StatusDay>,
     /// The raw provider requests, only when the caller asks for them.

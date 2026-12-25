@@ -93,7 +93,7 @@ pub struct FillParam {
     #[schemars(description = "Project code or name (for tenants with project reporting)")]
     pub project: Option<String>,
     #[schemars(
-        description = "Also write holidays and days that already have a report, such as hours or leave (default: false, skip them). Set it only when the user asks to replace those reports."
+        description = "Also write holidays and days that have an error or a report, such as hours or leave (default: false, skip them). Set it only when the user asks to replace those reports."
     )]
     pub replace_reported: Option<bool>,
     #[schemars(
@@ -402,7 +402,7 @@ impl ShaonMcpServer {
     }
 
     #[tool(
-        description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat), and holidays and days that already have a report unless replace_reported is true; `skipped` lists those with their current report. Returns `days`, one row per day to show the user before approval: date, type, entry, exit, project, and `replaces` (the reports that the write deletes or updates). Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
+        description = "Fill attendance for a date range. Defaults to dry-run preview. Skips weekends (Fri/Sat), and holidays and days that have a report or an error unless replace_reported is true; `skipped` lists those with their current report. Returns `days`, one row per day to show the user before approval: date, type, entry, exit, project, and `replaces` (the reports that the write deletes or updates). Human-attested write. Only set execute=true after the user has reviewed the dry-run preview and explicitly confirmed submission."
     )]
     async fn shaon_fill(&self, Parameters(req): Parameters<FillParam>) -> Result<String, String> {
         json_or_error(|| async {

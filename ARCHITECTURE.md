@@ -88,7 +88,7 @@ shaon is designed to make accidental writes hard, not impossible.
 - MCP writes require `execute: true`
 - previews are the default everywhere
 - `attendance report range` and `attendance auto-fill` skip Israeli weekends (Fri/Sat) unless explicitly overridden
-- both skip holidays and days that already have a report; only `attendance report range --replace-reported` / `replace_reported` replaces them
+- both skip holidays and days that have a report or an error; only `attendance report range --replace-reported` / `replace_reported` replaces them
 - `attendance auto-fill` has a `--max-days` / `max_days` safety cap
 
 ## Protocol Strategy

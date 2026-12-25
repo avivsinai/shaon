@@ -66,7 +66,7 @@ pub struct FillRangeOptions {
     pub hours: Option<(String, String)>,
     pub project: Option<String>,
     pub include_weekends: bool,
-    /// Also write the days that already have a report, and holidays. Without it, they are skipped.
+    /// Also write holidays and the days that have a report or an error. Without it, they are skipped.
     pub replace_reported: bool,
     pub mode: WriteMode,
 }
@@ -74,7 +74,7 @@ pub struct FillRangeOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FillRangeResult {
     pub previews: Vec<WritePreview>,
-    /// The days left as they are: they have a report, or they are holidays.
+    /// The days left as they are: holidays, and days that have a report or an error.
     pub skipped: Vec<CalendarDay>,
 }
 
@@ -275,7 +275,8 @@ async fn preflight_and_pin_project<P: AttendanceProvider>(
     }
 }
 
-/// Split `dates` into the days to write and the days that the calendar shows as reported.
+/// Split `dates` into the days to write and the days that `auto_fill` would skip too. An error
+/// counts, because the month view can hide the stored half of a day that misses its exit.
 async fn split_reported_days<P: AttendanceProvider>(
     provider: &mut P,
     dates: Vec<Date>,
@@ -291,7 +292,9 @@ async fn split_reported_days<P: AttendanceProvider>(
     let mut reported = Vec::new();
     for date in dates {
         match calendar.remove(&date) {
-            Some(day) if day.is_reported() || is_day_partial(&day) => reported.push(day),
+            Some(day) if day.has_error || day.is_reported() || is_day_partial(&day) => {
+                reported.push(day)
+            }
             Some(_) => unreported.push(date),
             None => {
                 return Err(ProviderError::new(
