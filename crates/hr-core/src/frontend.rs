@@ -51,7 +51,7 @@ pub fn parse_month_or_previous(value: Option<&str>) -> Result<Date, ProviderErro
     }
 }
 
-/// Whether `value` is a time of day in HH:MM format.
+/// Whether `value` is a time of day in HH:MM format. Hilan also shows `9:07`.
 pub fn is_time_pattern(value: &str) -> bool {
     let part = |part: &str, limit: u32| {
         part.len() <= 2
@@ -60,7 +60,7 @@ pub fn is_time_pattern(value: &str) -> bool {
     };
     value
         .split_once(':')
-        .is_some_and(|(hour, minute)| part(hour, 24) && part(minute, 60))
+        .is_some_and(|(hour, minute)| part(hour, 24) && minute.len() == 2 && part(minute, 60))
 }
 
 pub fn parse_time(value: &str) -> Result<String, ProviderError> {
@@ -271,7 +271,7 @@ pub fn build_write_response<'a>(
         } else {
             "dry_run"
         },
-        executed: !previews.is_empty() && previews.iter().all(|preview| preview.executed),
+        executed: mode.should_execute() && previews.iter().all(|preview| preview.executed),
         employee_id: previews
             .first()
             .and_then(|preview| preview.debug_field("employee_id")),
@@ -573,6 +573,22 @@ mod tests {
         assert_eq!(parse_month("2024-02").unwrap(), date(2024, 2, 1));
         assert_eq!(parse_date("2025-02-29").unwrap_err().code, "invalid_date");
         assert_eq!(parse_month("2024-13").unwrap_err().code, "invalid_month");
+    }
+
+    #[test]
+    fn a_time_needs_two_minute_digits() {
+        assert_eq!(parse_time("9:05"), Ok("9:05".to_string()));
+        assert_eq!(
+            parse_time("9:5").map_err(|err| err.code),
+            Err("invalid_time".into())
+        );
+    }
+
+    #[test]
+    fn an_executed_write_without_days_agrees_with_its_mode() {
+        let response = build_write_response("fill", WriteMode::Execute, &[], false);
+
+        assert_eq!((response.mode, response.executed), ("executed", true));
     }
 
     #[test]

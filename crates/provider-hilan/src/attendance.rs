@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::{
     format_form_fields_for_display, shift_month, HilanClient, WriteOutcomeUnknown,
+    WRITE_OUTCOME_UNKNOWN,
 };
 
 // Pre-compiled scraper selectors. Building a Selector allocates, so cache the
@@ -2194,8 +2195,9 @@ pub async fn fix_error_day(
     error_type: &str,
     execute: bool,
 ) -> Result<SubmitPreview> {
-    let preview =
-        fix_error_day_with_project(client, submit, None, report_id, error_type, execute).await?;
+    let preview = fix_error_day_with_project(client, submit, None, report_id, error_type, execute)
+        .await?
+        .0;
     if execute {
         // The wizard accepts a save it ignored, so success means that the error is gone.
         let day = submit.date.strftime("%Y-%m-%d");
@@ -2216,6 +2218,7 @@ pub async fn fix_error_day(
     Ok(preview)
 }
 
+/// The preview, and the type names that the error form lists by code.
 pub(crate) async fn fix_error_day_with_project(
     client: &mut HilanClient,
     submit: &AttendanceChange,
@@ -2223,7 +2226,7 @@ pub(crate) async fn fix_error_day_with_project(
     report_id: &str,
     error_type: &str,
     execute: bool,
-) -> Result<SubmitPreview> {
+) -> Result<(SubmitPreview, BTreeMap<String, String>)> {
     let url = format!(
         "{}/Hilannetv2/EmployeeErrorHandling.aspx?date={}&reportId={}&errorType={}&HideStrip=1&HideEmployeeStrip=1",
         client.base_url,
@@ -2251,16 +2254,17 @@ pub(crate) async fn fix_error_day_with_project(
         SubmitPage::ErrorWizard,
     )
     .await?;
+    let type_names = attendance_type_names(&html);
     let day = &mut preview.day;
     day.attendance_type = day
         .attendance_type_code
         .as_ref()
-        .and_then(|code| attendance_type_names(&html).remove(code));
+        .and_then(|code| type_names.get(code).cloned());
     day.note = Some(
         "The Hilan error form does not show which reports for this day the write replaces."
             .to_string(),
     );
-    Ok(preview)
+    Ok((preview, type_names))
 }
 
 async fn load_calendar_submit_form(
@@ -2573,6 +2577,8 @@ async fn replay_submit_with_fields(
                     if let Some(unanswered) = unanswered {
                         reason = format!("{unanswered:#}; readback: {reason}");
                     }
+                    // The save and the readback can each carry the prefix that the error adds.
+                    let reason = reason.replace(WRITE_OUTCOME_UNKNOWN, "");
                     return Err(WriteOutcomeUnknown(reason).into());
                 }
             }

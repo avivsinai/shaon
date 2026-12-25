@@ -8,6 +8,7 @@ use hr_core::{
 };
 use jiff::civil::Date;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::api;
@@ -23,7 +24,6 @@ pub struct HilanProvider {
 
 const MISSING_REPORT_ERROR_TYPE: &str = "63";
 const WORK_FROM_HOME_TYPE_CODE: &str = "120";
-const WORK_FROM_HOME_TYPE_NAME: &str = "work from home";
 const WORK_DAY_TYPE_CODE: &str = "0";
 const WIZARD_THEN_CALENDAR_NOTE: &str = "the follow-up calendar delete/apply steps depend on the post-clear Hilan state and are determined only during --execute.";
 
@@ -250,7 +250,7 @@ impl HilanProvider {
                 }),
             );
         }
-        ProviderError::new(code, err.to_string())
+        ProviderError::new(code, format!("{err:#}"))
     }
 
     fn provider_error(code: &'static str, err: anyhow::Error) -> ProviderError {
@@ -299,6 +299,7 @@ impl HilanProvider {
         steps: &[(&'static str, attendance::SubmitPreview)],
         action: &str,
         change: &AttendanceChange,
+        type_names: &BTreeMap<String, String>,
     ) -> WritePreview {
         let date = change.date;
         let final_step = &steps[steps.len() - 1].1;
@@ -319,7 +320,11 @@ impl HilanProvider {
             .attendance_type
             .clone()
             .filter(|_| applied.attendance_type_code == change.attendance_type_code)
-            .or_else(|| Some(WORK_FROM_HOME_TYPE_NAME.to_string()));
+            .or_else(|| {
+                type_names
+                    .get(change.attendance_type_code.as_ref()?)
+                    .cloned()
+            });
         let notes: Vec<&str> = steps
             .iter()
             .filter_map(|(_, step)| step.day.note.as_deref())
@@ -463,7 +468,7 @@ impl AttendanceProvider for HilanProvider {
                 };
 
                 let clear_submit = Self::error_clear_submit(change);
-                let mut clear_preview = attendance::fix_error_day_with_project(
+                let (mut clear_preview, type_names) = attendance::fix_error_day_with_project(
                     &mut self.client,
                     &clear_submit,
                     resolved_project.as_ref(),
@@ -474,7 +479,7 @@ impl AttendanceProvider for HilanProvider {
                 .await
                 .with_context(|| {
                     format!(
-                        "clear Hilan missing-report error before applying work from home for {}",
+                        "clear Hilan missing-report error before applying the requested type for {}",
                         change.date.strftime("%Y-%m-%d")
                     )
                 })
@@ -490,6 +495,7 @@ impl AttendanceProvider for HilanProvider {
                         &steps,
                         "fixed attendance error for",
                         change,
+                        &type_names,
                     ));
                 }
 
@@ -680,6 +686,7 @@ impl AttendanceProvider for HilanProvider {
                     &steps,
                     "fixed attendance error for",
                     change,
+                    &type_names,
                 ))
             }
         }
@@ -758,7 +765,6 @@ impl ReportProvider for HilanProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn fix_params_prefer_explicit_metadata() {

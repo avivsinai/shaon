@@ -122,17 +122,17 @@ pub async fn build_overview<P: AttendanceProvider>(
 ) -> Result<OverviewData, ProviderError> {
     let identity = provider.identity().await?;
     let calendar = provider.month_calendar(month).await?;
-    let attendance_types = load_attendance_types(provider).await?;
     let mut warnings = Vec::new();
-    let fix_targets = match provider.fix_targets(month).await {
-        Ok(targets) => targets,
-        Err(err) if err.code == "two_factor_required" => return Err(err),
-        Err(mut err) => {
-            err.message = format!("could not look up the fix targets: {}", err.message);
-            warnings.push(err);
-            Vec::new()
-        }
-    };
+    let attendance_types = items_or_warning(
+        provider.attendance_types().await,
+        "attendance types",
+        &mut warnings,
+    )?;
+    let fix_targets = items_or_warning(
+        provider.fix_targets(month).await,
+        "fix targets",
+        &mut warnings,
+    )?;
     let fix_targets_by_date = group_fix_targets_by_date(fix_targets);
 
     let is_current_month = month.year() == today.year() && month.month() == today.month();
@@ -554,13 +554,14 @@ pub async fn auto_fill<P: AttendanceProvider>(
                     } else {
                         Some(date.clone())
                     };
+                    let stop_error = err.to_string();
                     let unknown_day = is_unknown_save.then(|| AutoFillDayResult {
                         date: date.clone(),
                         attendance_type: options.type_display.clone(),
                         hours: hours_display.clone(),
                         project: options.project.clone(),
                         status: "failed".to_string(),
-                        error: Some(err.to_string()),
+                        error: Some(stop_error.clone()),
                     });
                     if !filled.is_empty() || is_unknown_save {
                         let completed_days: Vec<&AutoFillDayResult> = filled
@@ -586,12 +587,12 @@ pub async fn auto_fill<P: AttendanceProvider>(
                         if !failed_days.is_empty() {
                             let failed_summaries: Vec<String> = failed_days
                                 .iter()
-                                .map(|day| {
-                                    format!(
-                                        "{} ({})",
-                                        day.date,
-                                        day.error.as_deref().unwrap_or("unknown error")
-                                    )
+                                .map(|day| match day.error.as_deref() {
+                                    // The message already starts with this error.
+                                    Some(error) if error != stop_error => {
+                                        format!("{} ({error})", day.date)
+                                    }
+                                    _ => day.date.clone(),
                                 })
                                 .collect();
                             progress_parts.push(format!(
@@ -1115,17 +1116,20 @@ fn pad_or_truncate(value: &str, width: usize) -> String {
     format!("{truncated:<width$}")
 }
 
-async fn load_attendance_types<P: AttendanceProvider>(
-    provider: &mut P,
-) -> Result<Vec<AttendanceType>, ProviderError> {
-    match provider.attendance_types().await {
-        Ok(types) => Ok(types),
-        Err(err) if err.code == "two_factor_required" => Err(err),
-        Err(err) => {
-            tracing::debug!("attendance types lookup failed: {err}");
-            Ok(Vec::new())
+/// Continue without the items when their lookup fails, and warn about it. Two-factor stops.
+fn items_or_warning<T>(
+    lookup: Result<Vec<T>, ProviderError>,
+    what: &str,
+    warnings: &mut Vec<ProviderError>,
+) -> Result<Vec<T>, ProviderError> {
+    lookup.or_else(|mut err| {
+        if err.code == "two_factor_required" {
+            return Err(err);
         }
-    }
+        err.message = format!("could not look up the {what}: {}", err.message);
+        warnings.push(err);
+        Ok(Vec::new())
+    })
 }
 
 fn group_fix_targets_by_date(fix_targets: Vec<FixTarget>) -> BTreeMap<Date, Vec<FixTarget>> {

@@ -574,6 +574,23 @@ async fn build_overview_propagates_two_factor_from_fix_targets() {
     assert!(provider.fix_targets_called);
 }
 
+#[tokio::test]
+async fn overview_warns_when_the_attendance_types_are_unavailable() {
+    let mut provider = TwoFactorOverviewProvider {
+        fail_types_with_2fa: false,
+        fail_fix_targets_with_2fa: false,
+        fix_targets_called: false,
+    };
+
+    let overview = build_overview(&mut provider, date(2026, 4, 1), date(2026, 4, 10))
+        .await
+        .expect("overview without types");
+
+    let warnings: Vec<_> = overview.warnings.iter().map(|w| &*w.code).collect();
+    assert_eq!(warnings, ["attendance_types_failed"]);
+    assert!(overview.warnings[0].message.contains("transient failure"));
+}
+
 struct PartialTwoFactorSubmitProvider {
     fail_after: usize,
     submitted: Vec<Date>,
