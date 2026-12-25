@@ -1,15 +1,13 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use hr_core::{
-    AttendanceProvider, AttendanceType as CoreAttendanceType, DocumentDownload,
-    FixTarget as CoreFixTarget, PayslipProvider, ProviderError, ReportProvider, ReportSpec,
-    ReportTable, SalaryProvider, TaxFormProvider, WriteMode as CoreWriteMode,
-    WritePreview as CoreWritePreview,
+    frontend::*, AttendanceChange, AttendanceProvider, DocumentDownload, PayslipProvider,
+    ProviderError, ReportProvider, ReportSpec, SalaryProvider, TaxFormProvider,
+    WriteMode as CoreWriteMode, WritePreview as CoreWritePreview,
 };
 use jiff::{civil::Date, ZonedDateTime};
 use secrecy::ExposeSecret;
 use serde::Serialize;
-use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -18,150 +16,11 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use hr_core::use_cases;
-use provider_hilan::{attendance, client, ontology, Config, HilanProvider};
+use provider_hilan::{client, ontology, reports, Config, HilanProvider};
 
-use attendance::is_time_pattern;
 use client::{
     HilanClient, LoginOutcome, TwoFactorRequiredError, VerificationChallenge, VerificationMethod,
 };
-
-// ---------------------------------------------------------------------------
-// Overview command response types
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-struct OverviewResponse {
-    user: UserInfo,
-    month: String,
-    summary: MonthSummary,
-    attendance_types: Vec<CoreAttendanceType>,
-    error_days: Vec<ErrorDay>,
-    missing_days: Vec<MissingDay>,
-    suggested_actions: Vec<SuggestedAction>,
-    warnings: Vec<ProviderError>,
-}
-
-#[derive(Serialize)]
-struct StatusResponse {
-    month: String,
-    employee_id: String,
-    days: Vec<StatusDay>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-struct StatusDay {
-    date: String,
-    day_name: String,
-    has_error: bool,
-    error_message: Option<String>,
-    entry_time: Option<String>,
-    exit_time: Option<String>,
-    attendance_type: Option<String>,
-    total_hours: Option<String>,
-    source: hr_core::AttendanceSource,
-}
-
-#[derive(Serialize)]
-struct UserInfo {
-    user_id: String,
-    employee_id: String,
-    name: String,
-    is_manager: bool,
-}
-
-#[derive(Serialize)]
-struct MonthSummary {
-    total_work_days: u32,
-    reported: u32,
-    missing: u32,
-    errors: u32,
-}
-
-#[derive(Serialize)]
-struct ErrorDay {
-    date: String,
-    day_name: String,
-    error_message: String,
-    fix_params: Option<ErrorFixParams>,
-    fix_params_candidates: Vec<ErrorFixParams>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct ErrorFixParams {
-    report_id: String,
-    error_type: String,
-}
-
-#[derive(Serialize)]
-struct ErrorsResponse {
-    month: String,
-    employee_id: String,
-    error_count: usize,
-    errors: Vec<ErrorDay>,
-    warnings: Vec<ProviderError>,
-}
-
-#[derive(Serialize)]
-struct TypesResponse {
-    subdomain: String,
-    types: Vec<CoreAttendanceType>,
-}
-
-#[derive(Serialize)]
-struct AbsencesResponse {
-    symbol_count: usize,
-    symbols: Vec<hr_core::AbsenceSymbol>,
-}
-
-#[derive(Serialize)]
-struct SalaryResponse {
-    label: String,
-    entries: Vec<SalaryEntryResponse>,
-    percent_diff: Option<f64>,
-}
-
-#[derive(Serialize)]
-struct SalaryEntryResponse {
-    month: String,
-    amount: u64,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-struct MissingDay {
-    date: String,
-    day_name: String,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-struct FixableDay {
-    date: String,
-    report_id: String,
-    error_type: String,
-}
-
-/// Structured suggested actions as a tagged union, not an untyped `params` bag.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SuggestedAction {
-    FixErrors {
-        reason: String,
-        safety: String,
-        month: String,
-        count: u32,
-        fixable_days: Vec<FixableDay>,
-    },
-    FillMissing {
-        reason: String,
-        safety: String,
-        command: String,
-        month: String,
-        count: u32,
-        dates: Vec<String>,
-    },
-}
-
-const SHEET_REPORT_PATH: &str = "/Hilannetv2/Attendance/HoursAnalysis.aspx";
-const CORRECTIONS_REPORT_PATH: &str = "/Hilannetv2/Attendance/HoursReportLog.aspx";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -199,10 +58,6 @@ struct WriteMode {
 }
 
 impl WriteMode {
-    fn should_execute(&self) -> bool {
-        self.execute
-    }
-
     fn provider_mode(&self) -> CoreWriteMode {
         if self.execute {
             CoreWriteMode::Execute
@@ -212,29 +67,7 @@ impl WriteMode {
     }
 }
 
-#[derive(Serialize)]
-struct WriteOutput<'a> {
-    action: &'a str,
-    mode: &'a str,
-    #[serde(flatten)]
-    preview: &'a attendance::SubmitPreview,
-}
-
 const PAYSLIP_PASSWORD_WARNING: &str = "Sensitive: prints the current Hilan account password in plaintext to standard output. It does not recover historical passwords used for PDFs encrypted before a password change. Output may be captured by shells, terminals, logs, remote sessions, screenshots, and agent transcripts. Run only on a private interactive terminal you control.";
-
-impl<'a> WriteOutput<'a> {
-    fn new(action: &'a str, preview: &'a attendance::SubmitPreview) -> Self {
-        Self {
-            action,
-            mode: if preview.executed {
-                "executed"
-            } else {
-                "dry_run"
-            },
-            preview,
-        }
-    }
-}
 
 #[derive(Serialize)]
 struct ProviderWriteOutput<'a> {
@@ -272,34 +105,6 @@ impl<'a> ProviderWriteOutput<'a> {
             payload_display: preview.debug_field("payload_display"),
         }
     }
-}
-
-#[derive(Serialize)]
-struct ReportResponse {
-    report: ReportMetadata,
-    column_count: usize,
-    row_count: usize,
-    columns: Vec<ReportColumn>,
-    rows: Vec<ReportRow>,
-}
-
-#[derive(Serialize)]
-struct ReportMetadata {
-    kind: String,
-    requested: String,
-    provider_name: String,
-}
-
-#[derive(Serialize)]
-struct ReportColumn {
-    index: usize,
-    name: String,
-}
-
-#[derive(Serialize)]
-struct ReportRow {
-    index: usize,
-    cells: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -458,8 +263,8 @@ struct AutoFillArgs {
 
 #[derive(Args, Debug, Clone)]
 struct SalaryArgs {
-    /// Number of months to show (default: 2)
-    #[arg(long, default_value = "2")]
+    /// Number of months to show
+    #[arg(long, default_value_t = DEFAULT_SALARY_MONTHS)]
     months: u32,
 }
 
@@ -1098,7 +903,8 @@ async fn run_attendance_command(
             run_overview(&mut provider, args.month.as_deref(), args.detailed, json).await?;
         }
         AttendanceCommand::Report { command } => {
-            run_attendance_report_command(command, client, subdomain, json).await?;
+            let mut provider = HilanProvider::from_client(client);
+            run_attendance_report_command(command, &mut provider, json).await?;
         }
         AttendanceCommand::AutoFill(args) => {
             let month_date = parse_month_or_current(args.month.as_deref())?;
@@ -1115,7 +921,7 @@ async fn run_attendance_command(
                         );
                     }
                 }
-                bail!("{msg}");
+                return Err(ProviderError::new("invalid_auto_fill_request", msg).into());
             }
 
             let resolved_type =
@@ -1206,8 +1012,7 @@ async fn run_attendance_command(
 
 async fn run_attendance_report_command(
     command: AttendanceReportCommand,
-    mut client: HilanClient,
-    subdomain: &str,
+    provider: &mut impl AttendanceProvider,
     json: bool,
 ) -> Result<()> {
     match command {
@@ -1222,64 +1027,39 @@ async fn run_attendance_report_command(
                 bail!("--project is only supported with `shaon attendance report today --in`");
             }
 
-            let execute = args.write_mode.should_execute();
-            if args.r#in {
-                if args.attendance_type.is_some() {
-                    client.ensure_authenticated().await?;
-                }
-                let type_code = resolve_attendance_type_code(
-                    &mut client,
-                    subdomain,
-                    args.attendance_type.as_deref(),
+            let type_code =
+                use_cases::resolve_attendance_type(provider, args.attendance_type.as_deref())
+                    .await
+                    .map_err(provider_error)?
+                    .map(|resolved| resolved.code);
+            let now = ZonedDateTime::now();
+            let time = now.strftime("%H:%M").to_string();
+            let (action, change) = if args.r#in {
+                (
+                    "report-today-in",
+                    AttendanceChange::clock_in(now.date(), type_code, time, args.project),
                 )
-                .await?;
-                let submit = attendance::AttendanceSubmit {
-                    date: ZonedDateTime::now().date(),
-                    attendance_type_code: type_code,
-                    entry_time: Some(current_local_time_hhmm()),
-                    exit_time: None,
-                    comment: None,
-                    project: args.project.clone(),
-                    project_exact_id: false,
-                    clear_entry: false,
-                    clear_exit: false,
-                    clear_comment: false,
-                    default_work_day: args.attendance_type.is_none(),
-                };
-                let preview = attendance::submit_day(&mut client, &submit, execute).await?;
-                if json {
-                    print_json(&WriteOutput::new("report-today-in", &preview))?;
-                } else {
-                    print_submit_preview("report-today-in", &preview);
-                }
             } else {
-                let submit = attendance::AttendanceSubmit {
-                    date: ZonedDateTime::now().date(),
-                    attendance_type_code: None,
-                    entry_time: None,
-                    exit_time: Some(current_local_time_hhmm()),
-                    comment: None,
-                    project: None,
-                    project_exact_id: false,
-                    clear_entry: false,
-                    clear_exit: false,
-                    clear_comment: false,
-                    default_work_day: false,
-                };
-                let preview = attendance::submit_day(&mut client, &submit, execute).await?;
-                if json {
-                    print_json(&WriteOutput::new("report-today-out", &preview))?;
-                } else {
-                    print_submit_preview("report-today-out", &preview);
-                }
+                (
+                    "report-today-out",
+                    AttendanceChange::clock_out(now.date(), time),
+                )
+            };
+            let preview = provider
+                .submit_day(&change, args.write_mode.provider_mode())
+                .await
+                .map_err(provider_error)?;
+            if json {
+                print_json(&ProviderWriteOutput::new(action, &preview))?;
+            } else {
+                print_provider_preview(action, &preview);
             }
         }
         AttendanceReportCommand::Day(args) => {
             let date = parse_date(&args.day)?;
             let hours_range = args.hours.as_deref().map(parse_hours_range).transpose()?;
-            let mut provider = HilanProvider::from_client(client);
             let type_code =
-                use_cases::resolve_attendance_type(&mut provider, args.attendance_type.as_deref())
+                use_cases::resolve_attendance_type(provider, args.attendance_type.as_deref())
                     .await
                     .map_err(provider_error)?
                     .map(|resolved| resolved.code);
@@ -1295,20 +1075,15 @@ async fn run_attendance_report_command(
             }
         }
         AttendanceReportCommand::Range(args) => {
-            let from_date = parse_date(&args.from)?;
-            let to_date = parse_date(&args.to)?;
-            if from_date > to_date {
-                bail!("--from must be before or equal to --to");
-            }
+            let (from_date, to_date) = parse_date_range(&args.from, &args.to)?;
             let hours_range = args.hours.as_deref().map(parse_hours_range).transpose()?;
-            let mut provider = HilanProvider::from_client(client);
             let type_code =
-                use_cases::resolve_attendance_type(&mut provider, args.attendance_type.as_deref())
+                use_cases::resolve_attendance_type(provider, args.attendance_type.as_deref())
                     .await
                     .map_err(provider_error)?
                     .map(|resolved| resolved.code);
             let previews = use_cases::fill_range(
-                &mut provider,
+                provider,
                 from_date,
                 to_date,
                 use_cases::FillRangeOptions {
@@ -1461,12 +1236,12 @@ async fn run_reports_command(
         ReportsCommand::Sheet => (
             "sheet",
             "sheet".to_string(),
-            ReportSpec::Path(SHEET_REPORT_PATH.to_string()),
+            ReportSpec::Path(reports::SHEET_REPORT_PATH.to_string()),
         ),
         ReportsCommand::Corrections => (
             "corrections",
             "corrections".to_string(),
-            ReportSpec::Path(CORRECTIONS_REPORT_PATH.to_string()),
+            ReportSpec::Path(reports::CORRECTIONS_REPORT_PATH.to_string()),
         ),
     };
 
@@ -1509,7 +1284,7 @@ fn build_day_change(
     attendance_type_code: Option<String>,
     hours: Option<(String, String)>,
     project: Option<String>,
-) -> Result<hr_core::AttendanceChange> {
+) -> Result<AttendanceChange> {
     let (entry_time, exit_time) = match hours {
         Some((entry, exit)) => (Some(entry), Some(exit)),
         None => (None, None),
@@ -1520,7 +1295,7 @@ fn build_day_change(
         bail!("attendance report day requires --type or --hours");
     }
 
-    Ok(hr_core::AttendanceChange {
+    Ok(AttendanceChange {
         date,
         attendance_type_code,
         use_default_attendance_type,
@@ -1533,245 +1308,6 @@ fn build_day_change(
         clear_exit: false,
         clear_comment: false,
     })
-}
-
-fn find_fix_target_for_date(fix_targets: &[CoreFixTarget], date: Date) -> Result<CoreFixTarget> {
-    let mut matches = fix_targets
-        .iter()
-        .filter(|target| target.date == date)
-        .cloned();
-
-    match (matches.next(), matches.next()) {
-        (Some(target), None) => Ok(target),
-        (Some(_), Some(_)) => bail!(
-            "Found multiple fix targets for {}. Inspect `shaon attendance errors --month {}` and retry.",
-            date.strftime("%Y-%m-%d"),
-            date.strftime("%Y-%m")
-        ),
-        _ => bail!(
-            "No fix target found for {}. Run `shaon attendance errors --month {}` first and confirm the day is still fixable.",
-            date.strftime("%Y-%m-%d"),
-            date.strftime("%Y-%m")
-        ),
-    }
-}
-
-fn build_errors_response(overview: &use_cases::OverviewData) -> ErrorsResponse {
-    ErrorsResponse {
-        month: overview.month.strftime("%Y-%m").to_string(),
-        employee_id: overview.calendar.employee_id.clone(),
-        error_count: overview.error_days.len(),
-        errors: overview
-            .error_days
-            .iter()
-            .map(error_day_from_overview)
-            .collect(),
-        warnings: overview.warnings.clone(),
-    }
-}
-
-fn build_status_response(calendar: &hr_core::MonthCalendar) -> StatusResponse {
-    StatusResponse {
-        month: calendar.month.strftime("%Y-%m").to_string(),
-        employee_id: calendar.employee_id.clone(),
-        days: calendar
-            .days
-            .iter()
-            .map(status_day_from_calendar_day)
-            .collect(),
-    }
-}
-
-fn build_types_response(subdomain: &str, types: &[CoreAttendanceType]) -> TypesResponse {
-    TypesResponse {
-        subdomain: subdomain.to_string(),
-        types: types.to_vec(),
-    }
-}
-
-fn build_absences_response(symbols: &[hr_core::AbsenceSymbol]) -> AbsencesResponse {
-    AbsencesResponse {
-        symbol_count: symbols.len(),
-        symbols: symbols.to_vec(),
-    }
-}
-
-fn build_salary_response(summary: &hr_core::SalarySummary) -> SalaryResponse {
-    SalaryResponse {
-        label: summary.label.clone(),
-        entries: summary
-            .entries
-            .iter()
-            .map(|entry| SalaryEntryResponse {
-                month: entry.month.strftime("%Y-%m").to_string(),
-                amount: entry.amount,
-            })
-            .collect(),
-        percent_diff: summary.percent_diff,
-    }
-}
-
-fn build_overview_response(overview: &use_cases::OverviewData) -> OverviewResponse {
-    let missing_dates: BTreeSet<Date> = overview.missing_days.iter().copied().collect();
-
-    let missing_days = overview
-        .calendar
-        .days
-        .iter()
-        .filter(|day| missing_dates.contains(&day.date))
-        .map(missing_day_from_calendar_day)
-        .collect();
-
-    let suggested_actions = overview
-        .suggested_actions
-        .iter()
-        .map(suggested_action_from_plan)
-        .collect();
-
-    OverviewResponse {
-        user: UserInfo {
-            user_id: overview.identity.user_id.clone(),
-            employee_id: overview.identity.employee_id.clone(),
-            name: overview.identity.display_name.clone(),
-            is_manager: overview.identity.is_manager,
-        },
-        month: overview.month.strftime("%Y-%m").to_string(),
-        summary: MonthSummary {
-            total_work_days: overview.summary.total_work_days,
-            reported: overview.summary.reported,
-            missing: overview.summary.missing,
-            errors: overview.summary.errors,
-        },
-        attendance_types: overview.attendance_types.clone(),
-        error_days: overview
-            .error_days
-            .iter()
-            .map(error_day_from_overview)
-            .collect(),
-        missing_days,
-        suggested_actions,
-        warnings: overview.warnings.clone(),
-    }
-}
-
-fn status_day_from_calendar_day(day: &hr_core::CalendarDay) -> StatusDay {
-    StatusDay {
-        date: day.date.strftime("%Y-%m-%d").to_string(),
-        day_name: day.day_name.clone(),
-        has_error: day.has_error,
-        error_message: day.error_message.clone(),
-        entry_time: day.entry_time.clone(),
-        exit_time: day.exit_time.clone(),
-        attendance_type: day.attendance_type.clone(),
-        total_hours: day.total_hours.clone(),
-        source: day.source,
-    }
-}
-
-fn missing_day_from_calendar_day(day: &hr_core::CalendarDay) -> MissingDay {
-    MissingDay {
-        date: day.date.strftime("%Y-%m-%d").to_string(),
-        day_name: day.day_name.clone(),
-    }
-}
-
-fn error_day_from_overview(entry: &use_cases::OverviewErrorDay) -> ErrorDay {
-    let fix_params_candidates = error_fix_params_candidates(&entry.fix_targets);
-    let fix_params = match fix_params_candidates.as_slice() {
-        [candidate] => Some(candidate.clone()),
-        _ => None,
-    };
-
-    ErrorDay {
-        date: entry.day.date.strftime("%Y-%m-%d").to_string(),
-        day_name: entry.day.day_name.clone(),
-        error_message: entry
-            .day
-            .error_message
-            .clone()
-            .unwrap_or_else(|| "missing report".to_string()),
-        fix_params,
-        fix_params_candidates,
-    }
-}
-
-fn suggested_action_from_plan(action: &use_cases::SuggestedActionPlan) -> SuggestedAction {
-    match action {
-        use_cases::SuggestedActionPlan::FixErrors {
-            month,
-            count,
-            fixable_targets,
-        } => SuggestedAction::FixErrors {
-            reason: format!("{count} day(s) have attendance errors"),
-            safety: "dry_run_default".to_string(),
-            month: month.strftime("%Y-%m").to_string(),
-            count: *count,
-            fixable_days: fixable_targets
-                .iter()
-                .filter_map(|target| {
-                    error_fix_params_from_target(target).map(|params| FixableDay {
-                        date: target.date.strftime("%Y-%m-%d").to_string(),
-                        report_id: params.report_id,
-                        error_type: params.error_type,
-                    })
-                })
-                .collect(),
-        },
-        use_cases::SuggestedActionPlan::FillMissing {
-            month,
-            dates,
-            max_days,
-        } => {
-            let month = month.strftime("%Y-%m").to_string();
-            let mut command = format!(
-                "shaon attendance auto-fill --month {month} --type <type> --hours <HH:MM-HH:MM>"
-            );
-            if let Some(max_days) = max_days {
-                command.push_str(&format!(" --max-days {max_days}"));
-            }
-            SuggestedAction::FillMissing {
-                reason: format!("{} work day(s) have no attendance report", dates.len()),
-                safety: "dry_run_default".to_string(),
-                command,
-                month,
-                count: dates.len() as u32,
-                dates: dates
-                    .iter()
-                    .map(|date| date.strftime("%Y-%m-%d").to_string())
-                    .collect(),
-            }
-        }
-    }
-}
-
-fn build_report_response(kind: &str, requested: &str, table: &ReportTable) -> ReportResponse {
-    ReportResponse {
-        report: ReportMetadata {
-            kind: kind.to_string(),
-            requested: requested.to_string(),
-            provider_name: table.name.clone(),
-        },
-        column_count: table.headers.len(),
-        row_count: table.rows.len(),
-        columns: table
-            .headers
-            .iter()
-            .enumerate()
-            .map(|(index, name)| ReportColumn {
-                index,
-                name: name.clone(),
-            })
-            .collect(),
-        rows: table
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, cells)| ReportRow {
-                index,
-                cells: cells.clone(),
-            })
-            .collect(),
-    }
 }
 
 fn print_payslip_download(download: DocumentDownload, json: bool) -> Result<()> {
@@ -1829,73 +1365,9 @@ fn viewer_name() -> &'static str {
     "the system PDF viewer"
 }
 
-fn parse_month_or_previous(month: Option<&str>) -> Result<Date> {
-    match month {
-        Some(value) => parse_month(value),
-        None => Ok(client::previous_month_start(ZonedDateTime::now().date())?),
-    }
-}
-
-fn parse_month_or_current(month: Option<&str>) -> Result<Date> {
-    match month {
-        Some(value) => parse_month(value),
-        None => Ok(current_month_start()),
-    }
-}
-
-fn parse_month(value: &str) -> Result<Date> {
-    parse_date(&format!("{value}-01"))
-}
-
-fn parse_date(value: &str) -> Result<Date> {
-    Ok(Date::strptime("%Y-%m-%d", value)?)
-}
-
-fn parse_hours_range(value: &str) -> Result<(String, String)> {
-    let (entry, exit) = value
-        .split_once('-')
-        .ok_or_else(|| anyhow::anyhow!("hours must be in HH:MM-HH:MM format"))?;
-
-    if !is_time_pattern(entry) || !is_time_pattern(exit) {
-        bail!("hours must be in HH:MM-HH:MM format");
-    }
-
-    Ok((entry.to_string(), exit.to_string()))
-}
-
-async fn resolve_attendance_type_code(
-    client: &mut HilanClient,
-    subdomain: &str,
-    requested: Option<&str>,
-) -> Result<Option<String>> {
-    let Some(requested) = requested else {
-        return Ok(None);
-    };
-
-    let ontology = ontology::OrgOntology::load_or_sync(client, subdomain).await?;
-    Ok(Some(ontology.validate_type(requested)?.code.clone()))
-}
-
-fn current_local_time_hhmm() -> String {
-    ZonedDateTime::now().strftime("%H:%M").to_string()
-}
-
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
-}
-
-fn print_submit_preview(action: &str, preview: &attendance::SubmitPreview) {
-    let mode = if preview.executed {
-        "EXECUTED"
-    } else {
-        "DRY RUN"
-    };
-    println!("{action} [{mode}]");
-    println!("Target URL: {}", preview.url);
-    println!("Employee ID: {}", preview.employee_id);
-    println!("Button: {} = {}", preview.button_name, preview.button_value);
-    println!("{}", preview.payload_display);
 }
 
 fn print_provider_preview(action: &str, preview: &CoreWritePreview) {
@@ -1922,10 +1394,6 @@ fn print_provider_preview(action: &str, preview: &CoreWritePreview) {
     } else {
         println!("{}", preview.summary);
     }
-}
-
-fn current_month_start() -> Date {
-    ZonedDateTime::now().date().first_of_month()
 }
 
 fn format_number(value: u64) -> String {
@@ -2034,35 +1502,6 @@ fn print_overview_human(ctx: &OverviewResponse) {
             println!("  [{kind}] {reason} -- {cmd_hint}");
         }
     }
-}
-
-fn error_fix_params_from_target(target: &hr_core::FixTarget) -> Option<ErrorFixParams> {
-    let provider_ref_parts = target.provider_ref.split_once(':');
-    let report_id = target
-        .metadata
-        .get("report_id")
-        .cloned()
-        .or_else(|| provider_ref_parts.map(|(report_id, _)| report_id.to_string()));
-    let error_type = target
-        .metadata
-        .get("error_type")
-        .cloned()
-        .or_else(|| provider_ref_parts.map(|(_, error_type)| error_type.to_string()));
-
-    match (report_id, error_type) {
-        (Some(report_id), Some(error_type)) => Some(ErrorFixParams {
-            report_id,
-            error_type,
-        }),
-        _ => None,
-    }
-}
-
-fn error_fix_params_candidates(targets: &[hr_core::FixTarget]) -> Vec<ErrorFixParams> {
-    targets
-        .iter()
-        .filter_map(error_fix_params_from_target)
-        .collect()
 }
 
 fn print_calendar_verbose(calendar: &hr_core::MonthCalendar) {
@@ -2191,77 +1630,8 @@ fn render_partial_commit_message(headline: &str, details: &serde_json::Value) ->
 mod tests {
     use super::*;
     use hr_core::{
-        AbsenceSymbol, AttendanceSource, CalendarDay, MonthCalendar, SalaryEntry, SalarySummary,
-        UserIdentity,
+        AttendanceSource, AttendanceType, CalendarDay, FixTarget, MonthCalendar, UserIdentity,
     };
-    use std::collections::BTreeMap;
-
-    fn sample_overview(targets: Vec<CoreFixTarget>) -> use_cases::OverviewData {
-        let month = Date::new(2026, 4, 1).unwrap();
-        let fixable_targets = targets.clone();
-        let missing_day = CalendarDay {
-            date: Date::new(2026, 4, 9).unwrap(),
-            day_name: "Wed".to_string(),
-            has_error: false,
-            error_message: None,
-            entry_time: None,
-            exit_time: None,
-            attendance_type: None,
-            total_hours: None,
-            source: AttendanceSource::Unreported,
-        };
-        let error_day = CalendarDay {
-            date: Date::new(2026, 4, 10).unwrap(),
-            day_name: "Thu".to_string(),
-            has_error: true,
-            error_message: Some("missing report".to_string()),
-            entry_time: None,
-            exit_time: None,
-            attendance_type: None,
-            total_hours: None,
-            source: AttendanceSource::Unreported,
-        };
-
-        use_cases::OverviewData {
-            identity: UserIdentity {
-                user_id: "123".to_string(),
-                employee_id: "123".to_string(),
-                display_name: "Test User".to_string(),
-                is_manager: false,
-            },
-            month,
-            calendar: MonthCalendar {
-                month,
-                employee_id: "123".to_string(),
-                days: vec![missing_day.clone(), error_day.clone()],
-            },
-            attendance_types: Vec::new(),
-            summary: use_cases::OverviewSummary {
-                total_work_days: 2,
-                reported: 0,
-                missing: 1,
-                errors: 1,
-            },
-            error_days: vec![use_cases::OverviewErrorDay {
-                day: error_day,
-                fix_targets: targets,
-            }],
-            missing_days: vec![missing_day.date],
-            suggested_actions: vec![
-                use_cases::SuggestedActionPlan::FixErrors {
-                    month,
-                    count: 1,
-                    fixable_targets,
-                },
-                use_cases::SuggestedActionPlan::FillMissing {
-                    month,
-                    dates: vec![missing_day.date],
-                    max_days: None,
-                },
-            ],
-            warnings: Vec::new(),
-        }
-    }
 
     #[test]
     fn attendance_report_day_parses() {
@@ -2526,161 +1896,6 @@ mod tests {
         assert!(!merged_withdrawn.is_save_browser_offered());
     }
 
-    #[test]
-    fn find_fix_target_for_date_returns_the_matching_target() {
-        let target = CoreFixTarget {
-            date: Date::new(2026, 4, 10).unwrap(),
-            issue_kind: Some("missing_report".to_string()),
-            provider_ref: "report:error".to_string(),
-            metadata: BTreeMap::from([
-                ("report_id".to_string(), "report".to_string()),
-                ("error_type".to_string(), "error".to_string()),
-            ]),
-        };
-        let overview = sample_overview(vec![target.clone()]);
-
-        let found = find_fix_target_for_date(
-            &overview.error_days[0].fix_targets,
-            Date::new(2026, 4, 10).unwrap(),
-        )
-        .expect("find target");
-
-        assert_eq!(found, target);
-    }
-
-    #[test]
-    fn find_fix_target_for_date_fails_when_missing() {
-        let overview = sample_overview(Vec::new());
-
-        let err = find_fix_target_for_date(
-            &overview.error_days[0].fix_targets,
-            Date::new(2026, 4, 10).unwrap(),
-        )
-        .expect_err("missing target should fail");
-
-        assert!(err
-            .to_string()
-            .contains("No fix target found for 2026-04-10"));
-    }
-
-    #[test]
-    fn find_fix_target_for_date_fails_when_multiple_targets_match() {
-        let date = Date::new(2026, 4, 10).unwrap();
-        let overview = sample_overview(vec![
-            CoreFixTarget {
-                date,
-                issue_kind: Some("missing_report".to_string()),
-                provider_ref: "report-1:63".to_string(),
-                metadata: BTreeMap::from([
-                    ("report_id".to_string(), "report-1".to_string()),
-                    ("error_type".to_string(), "63".to_string()),
-                ]),
-            },
-            CoreFixTarget {
-                date,
-                issue_kind: Some("missing_report".to_string()),
-                provider_ref: "report-2:18".to_string(),
-                metadata: BTreeMap::from([
-                    ("report_id".to_string(), "report-2".to_string()),
-                    ("error_type".to_string(), "18".to_string()),
-                ]),
-            },
-        ]);
-
-        let err = find_fix_target_for_date(&overview.error_days[0].fix_targets, date)
-            .expect_err("multiple targets should fail");
-
-        assert!(err
-            .to_string()
-            .contains("Found multiple fix targets for 2026-04-10"));
-    }
-
-    #[test]
-    fn build_errors_response_preserves_multiple_fix_param_candidates() {
-        let date = Date::new(2026, 4, 10).unwrap();
-        let overview = sample_overview(vec![
-            CoreFixTarget {
-                date,
-                issue_kind: Some("missing_report".to_string()),
-                provider_ref: "report-1:63".to_string(),
-                metadata: BTreeMap::from([
-                    ("report_id".to_string(), "report-1".to_string()),
-                    ("error_type".to_string(), "63".to_string()),
-                ]),
-            },
-            CoreFixTarget {
-                date,
-                issue_kind: Some("missing_report".to_string()),
-                provider_ref: "report-2:18".to_string(),
-                metadata: BTreeMap::from([
-                    ("report_id".to_string(), "report-2".to_string()),
-                    ("error_type".to_string(), "18".to_string()),
-                ]),
-            },
-        ]);
-
-        let response = build_errors_response(&overview);
-
-        assert_eq!(response.error_count, 1);
-        assert_eq!(response.errors[0].fix_params, None);
-        assert_eq!(response.errors[0].fix_params_candidates.len(), 2);
-    }
-
-    #[test]
-    fn build_errors_response_keeps_empty_fix_param_candidates_visible() {
-        let overview = sample_overview(Vec::new());
-
-        let value = serde_json::to_value(build_errors_response(&overview)).expect("serialize");
-
-        assert!(value["errors"][0].get("fix_params_candidates").is_some());
-        assert_eq!(
-            value["errors"][0]["fix_params_candidates"]
-                .as_array()
-                .expect("array")
-                .len(),
-            0
-        );
-    }
-
-    #[test]
-    fn build_status_response_uses_stable_day_schema() {
-        let overview = sample_overview(Vec::new());
-
-        let value = serde_json::to_value(build_status_response(&overview.calendar))
-            .expect("serialize status response");
-
-        assert_eq!(value["month"], "2026-04");
-        assert!(value["days"][0].get("day_name").is_some());
-        assert!(value["days"][0].get("day").is_none());
-        assert!(value["days"][0].get("source").is_some());
-    }
-
-    #[test]
-    fn build_overview_response_uses_structured_missing_days_and_actions() {
-        let date = Date::new(2026, 4, 10).unwrap();
-        let overview = sample_overview(vec![CoreFixTarget {
-            date,
-            issue_kind: Some("missing_report".to_string()),
-            provider_ref: "report:error".to_string(),
-            metadata: BTreeMap::from([
-                ("report_id".to_string(), "report".to_string()),
-                ("error_type".to_string(), "error".to_string()),
-            ]),
-        }]);
-
-        let value =
-            serde_json::to_value(build_overview_response(&overview)).expect("serialize overview");
-
-        assert_eq!(value["missing_days"][0]["date"], "2026-04-09");
-        assert_eq!(value["missing_days"][0]["day_name"], "Wed");
-        assert_eq!(value["suggested_actions"][0]["kind"], "fix_errors");
-        assert_eq!(value["suggested_actions"][0]["month"], "2026-04");
-        assert!(value["suggested_actions"][0].get("params").is_none());
-        assert_eq!(value["suggested_actions"][1]["kind"], "fill_missing");
-        assert_eq!(value["suggested_actions"][1]["month"], "2026-04");
-        assert_eq!(value["suggested_actions"][1]["dates"][0], "2026-04-09");
-    }
-
     /// November 2026 with vacation on 8-12 and reported hours on every other work day.
     #[derive(Default)]
     struct NovemberProvider {
@@ -2741,14 +1956,14 @@ mod tests {
 
         async fn attendance_types(
             &mut self,
-        ) -> std::result::Result<Vec<CoreAttendanceType>, ProviderError> {
+        ) -> std::result::Result<Vec<AttendanceType>, ProviderError> {
             Ok(Vec::new())
         }
 
         async fn fix_targets(
             &mut self,
             _month: Date,
-        ) -> std::result::Result<Vec<CoreFixTarget>, ProviderError> {
+        ) -> std::result::Result<Vec<FixTarget>, ProviderError> {
             if self.fix_targets_unavailable {
                 return Err(ProviderError::new("fix_targets_failed", "HTTP 500"));
             }
@@ -2757,7 +1972,7 @@ mod tests {
 
         async fn submit_day(
             &mut self,
-            change: &hr_core::AttendanceChange,
+            change: &AttendanceChange,
             mode: CoreWriteMode,
         ) -> std::result::Result<CoreWritePreview, ProviderError> {
             assert_eq!(mode, CoreWriteMode::Execute);
@@ -2777,8 +1992,8 @@ mod tests {
 
         async fn fix_day(
             &mut self,
-            _target: &CoreFixTarget,
-            _change: &hr_core::AttendanceChange,
+            _target: &FixTarget,
+            _change: &AttendanceChange,
             _mode: CoreWriteMode,
         ) -> std::result::Result<CoreWritePreview, ProviderError> {
             unreachable!("no error days")
@@ -2880,6 +2095,38 @@ mod tests {
         assert_eq!(details["completed_days"][0]["date"], "2026-11-26 Thu");
     }
 
+    #[tokio::test]
+    async fn a_rejected_report_today_fails_with_the_provider_code() {
+        let mut provider = NovemberProvider {
+            rejected: (1..=31).collect(),
+            ..Default::default()
+        };
+        let command = Cli::try_parse_from([
+            "shaon",
+            "attendance",
+            "report",
+            "today",
+            "--in",
+            "--execute",
+        ])
+        .map(|cli| cli.command);
+        let Ok(Commands::Attendance {
+            command: AttendanceCommand::Report { command },
+        }) = command
+        else {
+            panic!("unexpected command shape: {command:?}");
+        };
+
+        let err = run_attendance_report_command(command, &mut provider, true)
+            .await
+            .expect_err("the provider rejects the day");
+
+        assert_eq!(
+            json_error(&err).expect("error envelope")["error"]["code"],
+            "attendance_submit_failed"
+        );
+    }
+
     #[test]
     fn json_error_keeps_the_code_and_details_of_every_provider_error() {
         let err = provider_error(
@@ -2912,47 +2159,6 @@ mod tests {
         let value = serde_json::to_value(build_errors_response(&overview)).unwrap();
 
         assert_eq!(value["warnings"][0]["code"], "fix_targets_failed");
-    }
-
-    #[test]
-    fn build_types_and_absences_responses_match_mcp_envelopes() {
-        let types = vec![CoreAttendanceType {
-            code: "120".to_string(),
-            name_he: "רגיל".to_string(),
-            name_en: Some("regular".to_string()),
-        }];
-        let symbols = vec![AbsenceSymbol {
-            id: "1".to_string(),
-            name: "Vacation".to_string(),
-            display_name: Some("Vacation".to_string()),
-        }];
-
-        let types_value =
-            serde_json::to_value(build_types_response("acme", &types)).expect("serialize types");
-        let absences_value =
-            serde_json::to_value(build_absences_response(&symbols)).expect("serialize absences");
-
-        assert_eq!(types_value["subdomain"], "acme");
-        assert_eq!(types_value["types"][0]["code"], "120");
-        assert_eq!(absences_value["symbol_count"], 1);
-        assert_eq!(absences_value["symbols"][0]["id"], "1");
-    }
-
-    #[test]
-    fn build_salary_response_formats_months_as_year_month() {
-        let summary = SalarySummary {
-            label: "Net".to_string(),
-            entries: vec![SalaryEntry {
-                month: Date::new(2026, 3, 1).unwrap(),
-                amount: 123_456,
-            }],
-            percent_diff: Some(1.5),
-        };
-
-        let value = serde_json::to_value(build_salary_response(&summary)).expect("serialize");
-
-        assert_eq!(value["entries"][0]["month"], "2026-03");
-        assert_eq!(value["entries"][0]["amount"], 123456);
     }
 
     #[test]

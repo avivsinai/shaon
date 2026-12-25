@@ -2,6 +2,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
 use hkdf::Hkdf;
+use hr_core::{SalaryEntry, SalarySummary};
 use jiff::{
     civil::Date,
     fmt::strtime::{BrokenDownTime, Config as StrtimeConfig, PosixCustom},
@@ -79,19 +80,6 @@ pub struct Form106Download {
     pub year: i32,
     pub path: PathBuf,
     pub size_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SalaryEntry {
-    pub month: Date,
-    pub amount: u64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SalarySummary {
-    pub label: String,
-    pub entries: Vec<SalaryEntry>,
-    pub percent_diff: Option<f64>,
 }
 
 struct TextResponse {
@@ -1028,7 +1016,7 @@ impl HilanClient {
     }
 
     async fn salary_from_html(&mut self, months: u32) -> Result<SalarySummary> {
-        let latest_month = previous_month_start(ZonedDateTime::now().date())?;
+        let latest_month = shift_month(ZonedDateTime::now().date(), -1)?;
         let offset = i32::try_from(months - 1).context("salary month range is too large")?;
         let oldest_month = shift_month(latest_month, -offset)?;
         let month_range = oldest_month
@@ -2073,10 +2061,6 @@ fn decrypt_cookie_blob(key: &[u8; COOKIE_KEY_LEN], encrypted: &[u8]) -> Result<V
 }
 
 /// Returns the first day of the month preceding `today`.
-pub fn previous_month_start(today: Date) -> Result<Date, jiff::Error> {
-    shift_month(today, -1)
-}
-
 pub(crate) fn shift_month(date: Date, months: i32) -> Result<Date, jiff::Error> {
     date.first_of_month()
         .checked_add(Span::new().try_months(months)?)

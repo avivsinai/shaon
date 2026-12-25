@@ -8,9 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 ### Changed
 - Declare Rust 1.89.0 as the minimum supported version, required by the locked dependencies.
+- The CLI and the MCP server build their JSON from the same code. MCP `shaon_salary` shows 2 months by default, as `payroll salary` does; it showed 3.
 
 ### Fixed
-- The `fill_missing` action in `attendance overview` and MCP `shaon_overview` now suggests auto-fill for the month, which writes only the missing days. It used to suggest a date range that also replaced reported days and deleted leave between them. In JSON, `month` and `dates` replace `from` and `to`; the CLI adds `command`, and MCP adds `tool` and, above the 10-day limit, `max_days`.
+- The `fill_missing` action in `attendance overview` and MCP `shaon_overview` now suggests auto-fill for the month, which writes only the missing days. It used to suggest a date range that also replaced reported days and deleted leave between them. In JSON, `month` and `dates` replace `from` and `to`, and `command`, `tool` and, above the 10-day limit, `max_days` are new.
 - Auto-fill skips every day that `attendance overview` counts as reported. It used to replace leave days that Hilan shows without a type name, and delete the leave.
 - A save that Hilan does not answer (timeout, dropped connection, HTTP 5xx) is checked against the calendar and is reported as saved or as `attendance_submit_outcome_unknown`, which stops auto-fill. It used to be reported as failed.
 - `attendance resolve` and MCP `shaon_resolve` report success only after Hilan no longer lists the error; otherwise they fail with `attendance_fix_outcome_unknown`.
@@ -19,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `attendance auto-fill --execute` and MCP `shaon_auto_fill` fail with `auto_fill_days_failed` when a day is not saved, and list the saved and failed days in `details`. The CLI used to exit 0. A successful result no longer has `summary.failed`.
 - With `--json`, every failure that has an error code prints one `error` object with `code`, `message`, `retryable` and `details`. Only two-factor errors did; the others printed text on stderr.
 - `attendance errors`, `attendance overview`, MCP `shaon_errors` and `shaon_overview` have a `warnings` list that says when the fix lookup failed. The days used to look like errors without a fix.
+- MCP write tools refuse a malformed time with `invalid_time` before any request. `shaon_fill` used to send an entry such as `9` to Hilan.
+- With `--json`, a malformed date, month or time, an inverted date range, and a day without exactly one error to resolve print an `error` object with a code. They used to print text on stderr.
+- `attendance report today` uses the same write path as `attendance report day`, so its failures have a code, such as `attendance_submit_failed`.
 - On Linux, `shaon auth`, the missing-password errors and the docs say that a reboot clears the stored login, and name the way to keep it: `SHAON_PASSWORD` with `SHAON_MASTER_KEY`.
 
 ## [0.14.11] - 2026-12-16

@@ -27,7 +27,7 @@ All three surfaces eventually go through `provider-hilan`, which implements the 
 
 | Path | Role |
 |------|------|
-| `crates/hr-core` | provider-agnostic DTOs, traits, error types, and use-cases |
+| `crates/hr-core` | provider-agnostic DTOs, traits, error types, and use-cases; `frontend` holds the JSON responses and the date, month and time parsing that the CLI and MCP share |
 | `crates/provider-hilan` | Hilan-specific transport, parsing, config, session reuse, retry, and protocol replay |
 | `crates/shaon-cli` | clap command definitions, rendering, JSON mode, auth UX |
 | `crates/shaon-mcp` | stdio MCP server and tool schemas |
@@ -75,6 +75,7 @@ chain and hostname verification remain enabled.
 
 ### 4. Frontends
 
+- Both frontends parse dates, months and times and build JSON responses with `hr_core::frontend`; add a response field there, not in one frontend
 - `shaon-cli` turns the provider into the explicit `attendance` / `payroll` / `reports` command tree plus a small set of top-level mode commands (`auth`, `serve`, `completions`)
 - `shaon-mcp` exposes a curated flat stdio tool surface for agents; tool names stay flat even though the CLI is hierarchical
 - the Claude Code skill gives natural-language entry points and can delegate to the CLI or MCP

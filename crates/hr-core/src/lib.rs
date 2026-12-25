@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod frontend;
 pub mod use_cases;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +99,47 @@ pub struct AttendanceChange {
     pub clear_entry: bool,
     pub clear_exit: bool,
     pub clear_comment: bool,
+}
+
+impl AttendanceChange {
+    /// Report the entry time; without a type, use the provider's default one.
+    pub fn clock_in(
+        date: Date,
+        attendance_type_code: Option<String>,
+        time: String,
+        project: Option<String>,
+    ) -> Self {
+        Self {
+            date,
+            use_default_attendance_type: attendance_type_code.is_none(),
+            attendance_type_code,
+            entry_time: Some(time),
+            exit_time: None,
+            comment: None,
+            project,
+            project_exact_id: false,
+            clear_entry: false,
+            clear_exit: false,
+            clear_comment: false,
+        }
+    }
+
+    /// Report the exit time on the row that the clock-in created.
+    pub fn clock_out(date: Date, time: String) -> Self {
+        Self {
+            date,
+            attendance_type_code: None,
+            use_default_attendance_type: false,
+            entry_time: None,
+            exit_time: Some(time),
+            comment: None,
+            project: None,
+            project_exact_id: false,
+            clear_entry: false,
+            clear_exit: false,
+            clear_comment: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

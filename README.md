@@ -187,9 +187,9 @@ JSON contract notes for agents:
 
 - `shaon attendance status --json` returns `{ month, employee_id, days[] }` with `day_name`, `entry_time`, `exit_time`, `attendance_type`, `total_hours`, `has_error`, `error_message`, and `source`.
 - `shaon attendance overview --json` returns `missing_days` as `{ date, day_name }` objects rather than bare strings.
-- `suggested_actions` is a tagged union keyed by `kind`; action fields live at the top level rather than inside a generic `params` bag. `fill_missing` carries `month`, `count`, `dates` and the auto-fill `command` to run; MCP returns `tool: "shaon_auto_fill"` in place of `command`, plus `max_days` when more than 10 days are missing.
+- `suggested_actions` is a tagged union keyed by `kind`; action fields live at the top level rather than inside a generic `params` bag. `fill_missing` carries `month`, `count`, `dates`, the auto-fill `command` to run, the MCP `tool` that does the same, and `max_days` when more than 10 days are missing.
 - `shaon attendance overview --json --detailed` adds a top-level `days[]` array using the same schema as `attendance status --json`.
-- A failure that has an error code prints `{ "error": { code, message, retryable, details } }` on stdout under `--json`, and the command exits 1. MCP tools return the same object with `isError: true`. Failures without a code are plain text on stderr, also with exit 1: bad arguments, configuration errors, and failures of `auth`, `attendance report today`, `payroll payslip view` and `cache refresh` other than `two_factor_required`.
+- A failure that has an error code prints `{ "error": { code, message, retryable, details } }` on stdout under `--json`, and the command exits 1. MCP tools return the same object with `isError: true`. A malformed date, month or time is refused before any request, with `invalid_date`, `invalid_month`, `invalid_hours` or `invalid_time`. Failures without a code are plain text on stderr: missing or conflicting options, configuration errors, and failures of `auth`, `payroll payslip view` and `cache refresh` other than `two_factor_required`.
 - `attendance auto-fill` continues after a day that Hilan rejects, and then fails with `auto_fill_days_failed`; `details` lists `completed_days` and `failed_days`.
 - `warnings` in `attendance errors` and `attendance overview` lists lookups that failed. With a `fix_targets_failed` warning, a null `fix_params` means unknown, not that the error has no fix.
 
@@ -230,6 +230,8 @@ shaon <command> --help
 ```
 
 ## MCP Server
+
+The tools return the same JSON as the CLI commands under `--json`, from the same code, and refuse the same bad arguments.
 
 Start the server with:
 
