@@ -8,9 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 ### Changed
 - Declare Rust 1.89.0 as the minimum supported version, required by the locked dependencies.
+- The CLI and the MCP server build their JSON from the same code. MCP `shaon_salary` shows 2 months by default, as `payroll salary` does; it showed 3.
+- **Breaking:** a write preview shows the facts to confirm: one row per day with the type, times and project, and the reports that the write deletes (such as leave) or updates. The raw form payload is no longer in these responses; CLI `--verbose` adds it. JSON fields:
+  - `attendance report today`, `day` and `range`, `attendance resolve`, and MCP `shaon_clock_in`, `shaon_clock_out`, `shaon_fill` and `shaon_resolve` return the same object: `action`, `mode`, `executed`, `employee_id`, `days`. A row of `days` has `date`, `attendance_type_code`, `attendance_type`, `entry_time`, `exit_time`, `project`, `replaces` and, when something is not known, `note`.
+  - Removed from these responses: `url`, `button_name`, `button_value` and `payload_display` in the CLI (now in `provider_debug` with `--verbose`), `summary` in `attendance report day` and `range` and in `attendance resolve`, and `resolved_project` and `resolved_project_id` in `attendance report today`; `summary`, `url`, `button` and `payload_display` in MCP; and `from`, `to`, `entry`, `exit`, `days_processed`, `execute` and `results` in `shaon_fill`.
+  - `attendance report range` prints one object. It printed an array with one object per day.
+  - `action` in the CLI is `clock_in`, `clock_out`, `report_day`, `fill` or `resolve`. It was `report-today-in`, `report-today-out`, `report-day`, `report-range` or `resolve`.
 
 ### Fixed
-- The `fill_missing` action in `attendance overview` and MCP `shaon_overview` now suggests auto-fill for the month, which writes only the missing days. It used to suggest a date range that also replaced reported days and deleted leave between them. In JSON, `month` and `dates` replace `from` and `to`; the CLI adds `command`, and MCP adds `tool` and, above the 10-day limit, `max_days`.
+- The `fill_missing` action in `attendance overview` and MCP `shaon_overview` now suggests auto-fill for the month, which writes only the missing days. It used to suggest a date range that also replaced reported days and deleted leave between them. In JSON, `month` and `dates` replace `from` and `to`, and `command`, `tool` and, above the 10-day limit, `max_days` are new.
 - Auto-fill skips every day that `attendance overview` counts as reported. It used to replace leave days that Hilan shows without a type name, and delete the leave.
 - A save that Hilan does not answer (timeout, dropped connection, HTTP 5xx) is checked against the calendar and is reported as saved or as `attendance_submit_outcome_unknown`, which stops auto-fill. It used to be reported as failed.
 - `attendance resolve` and MCP `shaon_resolve` report success only after Hilan no longer lists the error; otherwise they fail with `attendance_fix_outcome_unknown`.
@@ -19,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `attendance auto-fill --execute` and MCP `shaon_auto_fill` fail with `auto_fill_days_failed` when a day is not saved, and list the saved and failed days in `details`. The CLI used to exit 0. A successful result no longer has `summary.failed`.
 - With `--json`, every failure that has an error code prints one `error` object with `code`, `message`, `retryable` and `details`. Only two-factor errors did; the others printed text on stderr.
 - `attendance errors`, `attendance overview`, MCP `shaon_errors` and `shaon_overview` have a `warnings` list that says when the fix lookup failed. The days used to look like errors without a fix.
+- MCP write tools refuse a malformed time with `invalid_time` before any request. `shaon_fill` used to send an entry such as `9` to Hilan.
+- `--type` and the MCP `type` accept only a code or a name from `attendance types`; the other values fail with `unknown_attendance_type` before any write, and the error lists the available types. Only `attendance report today` checked a number; the other writes sent any number, or an empty value, to Hilan. So a code now needs the type list, as a name does: when the 24-hour cache is old, the command first loads the list, and fails if it cannot. The `attendance_type` of an auto-fill result is now the name also when the type was given as a code.
+- With `--json`, a malformed date, month or time, an inverted date range, `attendance auto-fill` without `--type` or `--hours`, and a day without exactly one error to resolve print an `error` object with a code. They used to print text on stderr.
+- `attendance report today` uses the same write path as `attendance report day`, so its failures have a code, such as `attendance_submit_failed`.
+- On Linux, `shaon auth`, the missing-password errors and the docs say that a reboot clears the stored login, and name the way to keep it: `SHAON_PASSWORD` with `SHAON_MASTER_KEY`.
 
 ## [0.14.11] - 2026-12-16
 ### Fixed
@@ -336,7 +347,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
-- Credentials in OS keychain (macOS Keychain, Linux Secret Service)
+- Credentials in OS keychain (macOS Keychain, Linux kernel keyring, which a reboot clears)
 - Session cookies encrypted at rest (AES-256-GCM)
 - Native-TLS eliminated (rustls-only)
 - Subdomain validation prevents URL manipulation

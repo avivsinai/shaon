@@ -1,11 +1,11 @@
-use jiff::civil::Date;
+use jiff::civil::{date, Date};
 use shaon::core::{
     AttendanceChange, AttendanceProvider, AttendanceType, FixTarget, MonthCalendar, ProviderError,
-    WriteMode, WritePreview,
+    WriteDay, WriteMode, WritePreview,
 };
 use shaon::use_cases::{
-    auto_fill, build_overview, fill_range, fix_day as run_fix_day, AutoFillOptions,
-    FillRangeOptions, SuggestedActionPlan,
+    auto_fill, build_overview, fill_range, fix_day as run_fix_day, resolve_attendance_type,
+    AutoFillOptions, FillRangeOptions, SuggestedActionPlan,
 };
 use std::collections::BTreeMap;
 
@@ -174,7 +174,11 @@ impl AttendanceProvider for RecordingProvider {
     }
 
     async fn attendance_types(&mut self) -> Result<Vec<AttendanceType>, ProviderError> {
-        Ok(Vec::new())
+        Ok(vec![AttendanceType {
+            code: "120".to_string(),
+            name_he: String::new(),
+            name_en: Some("work from home".to_string()),
+        }])
     }
 
     async fn fix_targets(&mut self, _month: Date) -> Result<Vec<FixTarget>, ProviderError> {
@@ -190,6 +194,7 @@ impl AttendanceProvider for RecordingProvider {
         Ok(WritePreview {
             executed: matches!(mode, WriteMode::Execute),
             summary: format!("submit {}", change.date),
+            day: WriteDay::default(),
             provider_debug: None,
         })
     }
@@ -204,8 +209,34 @@ impl AttendanceProvider for RecordingProvider {
         Ok(WritePreview {
             executed: matches!(mode, WriteMode::Execute),
             summary: format!("fix {}", change.date),
+            day: WriteDay::default(),
             provider_debug: None,
         })
+    }
+}
+
+#[tokio::test]
+async fn resolve_attendance_type_accepts_only_a_listed_type() {
+    let mut provider = RecordingProvider::new(MonthCalendar {
+        month: date(2026, 4, 1),
+        employee_id: "e-2".to_string(),
+        days: Vec::new(),
+    });
+
+    let listed = resolve_attendance_type(&mut provider, Some("120"))
+        .await
+        .expect("listed code")
+        .expect("a type");
+    assert_eq!(listed.code, "120");
+
+    for requested in ["999", ""] {
+        let result = resolve_attendance_type(&mut provider, Some(requested)).await;
+        assert_eq!(
+            result.as_ref().err().map(|err| &*err.code),
+            Some("unknown_attendance_type"),
+            "type {requested:?} is not in the list but gave {result:?}"
+        );
+        assert!(result.unwrap_err().message.contains("120"));
     }
 }
 
@@ -253,6 +284,41 @@ async fn fill_range_submits_each_non_weekend_day_via_provider() {
         Some("18:00")
     );
     assert!(provider.submissions[0].0.clear_comment);
+}
+
+#[tokio::test]
+async fn fill_range_keeps_sunday_and_skips_friday_and_saturday_across_years() {
+    for (from, to, expected) in [
+        (
+            date(2026, 12, 31),
+            date(2027, 1, 3),
+            vec![date(2026, 12, 31), date(2027, 1, 3)],
+        ),
+        (date(9999, 12, 30), Date::MAX, vec![date(9999, 12, 30)]),
+    ] {
+        let mut provider = RecordingProvider::new(MonthCalendar {
+            month: from,
+            employee_id: "e-2".to_string(),
+            days: Vec::new(),
+        });
+        fill_range(
+            &mut provider,
+            from,
+            to,
+            FillRangeOptions {
+                attendance_type_code: Some("0".to_string()),
+                hours: None,
+                project: None,
+                include_weekends: false,
+                mode: WriteMode::DryRun,
+            },
+        )
+        .await
+        .expect("fill range");
+
+        let days: Vec<Date> = provider.submissions.iter().map(|(c, _)| c.date).collect();
+        assert_eq!(days, expected);
+    }
 }
 
 #[tokio::test]
@@ -550,6 +616,7 @@ impl AttendanceProvider for PartialTwoFactorSubmitProvider {
         Ok(WritePreview {
             executed: mode.should_execute(),
             summary: format!("submitted {}", change.date),
+            day: WriteDay::default(),
             provider_debug: None,
         })
     }
@@ -809,14 +876,14 @@ async fn auto_fill_dry_run_with_project_validates_and_fails_fast() {
             if let Some(msg) = &self.fail_message {
                 return Err(ProviderError::new("attendance_submit_failed", msg.clone()));
             }
-            let preview: WritePreview = toml::from_str(
-                "executed = false\nsummary = 'dry run'\n[provider_debug]\nproject = '1001 - alpha'\nproject_id = '1001'\n",
-            )
-            .expect("parse preview");
             Ok(WritePreview {
                 executed: matches!(mode, WriteMode::Execute),
                 summary: format!("dry run {}", change.date),
-                provider_debug: preview.provider_debug,
+                day: WriteDay::default(),
+                provider_debug: Some(serde_json::json!({
+                    "project": "1001 - alpha",
+                    "project_id": "1001",
+                })),
             })
         }
         async fn fix_day(
@@ -950,14 +1017,14 @@ async fn fill_range_with_project_preflights_pins_id_and_reports_committed_days_o
                     "server rejected second day",
                 ));
             }
-            let preview: WritePreview = toml::from_str(
-                "executed = false\nsummary = 'ok'\n[provider_debug]\nproject = '1001 - alpha'\nproject_id = '1001'\n",
-            )
-            .expect("parse preview");
             Ok(WritePreview {
                 executed: matches!(mode, WriteMode::Execute),
                 summary: format!("submit {}", change.date),
-                provider_debug: preview.provider_debug,
+                day: WriteDay::default(),
+                provider_debug: Some(serde_json::json!({
+                    "project": "1001 - alpha",
+                    "project_id": "1001",
+                })),
             })
         }
         async fn fix_day(

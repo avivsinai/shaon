@@ -737,35 +737,34 @@ pub async fn resolve_attendance_type<P: AttendanceProvider>(
         return Ok(None);
     };
 
-    if requested.chars().all(|ch| ch.is_ascii_digit()) {
-        return Ok(Some(ResolvedAttendanceType {
-            code: requested.to_string(),
-            display: requested.to_string(),
-        }));
-    }
-
     let requested_lower = requested.to_lowercase();
     let types = provider.attendance_types().await?;
     types
-        .into_iter()
+        .iter()
         .find(|attendance_type| {
-            attendance_type.code.to_lowercase() == requested_lower
-                || attendance_type.name_he.to_lowercase() == requested_lower
-                || attendance_type
-                    .name_en
-                    .as_deref()
-                    .is_some_and(|name| name.to_lowercase() == requested_lower)
+            // `name_he` is empty when Hilan gives no Hebrew name; an empty request must not match it.
+            !requested.is_empty()
+                && (attendance_type.code.to_lowercase() == requested_lower
+                    || attendance_type.name_he.to_lowercase() == requested_lower
+                    || attendance_type
+                        .name_en
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase() == requested_lower))
         })
         .map(|attendance_type| ResolvedAttendanceType {
             display: attendance_type
                 .name_en
-                .unwrap_or(attendance_type.name_he.clone()),
-            code: attendance_type.code,
+                .clone()
+                .unwrap_or_else(|| attendance_type.name_he.clone()),
+            code: attendance_type.code.clone(),
         })
         .ok_or_else(|| {
             ProviderError::new(
                 "unknown_attendance_type",
-                format!("Unknown attendance type '{requested}'"),
+                format!(
+                    "Unknown attendance type '{requested}'. {}",
+                    format_attendance_types(&types)
+                ),
             )
         })
         .map(Some)
@@ -774,9 +773,12 @@ pub async fn resolve_attendance_type<P: AttendanceProvider>(
 pub async fn describe_attendance_types<P: AttendanceProvider>(
     provider: &mut P,
 ) -> Result<String, ProviderError> {
-    let types = provider.attendance_types().await?;
+    Ok(format_attendance_types(&provider.attendance_types().await?))
+}
+
+fn format_attendance_types(types: &[AttendanceType]) -> String {
     if types.is_empty() {
-        return Ok("No attendance types available.".to_string());
+        return "No attendance types available.".to_string();
     }
 
     let mut out = String::from("Available attendance types:\n");
@@ -791,7 +793,7 @@ pub async fn describe_attendance_types<P: AttendanceProvider>(
             attendance_type.code, attendance_type.name_he, en
         ));
     }
-    Ok(out)
+    out
 }
 
 pub fn error_days(calendar: &MonthCalendar) -> Vec<&CalendarDay> {

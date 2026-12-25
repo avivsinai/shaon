@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use hr_core::AttendanceType;
 use jiff::{SignedDuration, Timestamp};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize, Serializer};
@@ -7,13 +8,6 @@ use std::fs;
 use std::path::Path;
 
 use crate::client::HilanClient;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttendanceType {
-    pub code: String,
-    pub name_he: String,
-    pub name_en: Option<String>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OrgOntology {
@@ -79,33 +73,6 @@ impl OrgOntology {
         let json = serde_json::to_string_pretty(self).context("serialize ontology")?;
         fs::write(path, json).with_context(|| format!("write {}", path.display()))?;
         Ok(())
-    }
-
-    /// Case-insensitive match against code, name_he, or name_en.
-    /// Returns an error listing available types if not found.
-    pub fn validate_type(&self, name: &str) -> Result<&AttendanceType> {
-        let lower = name.to_lowercase();
-        self.types
-            .iter()
-            .find(|t| {
-                t.code.to_lowercase() == lower
-                    || t.name_he.to_lowercase() == lower
-                    || t.name_en
-                        .as_deref()
-                        .is_some_and(|en| en.to_lowercase() == lower)
-            })
-            .ok_or_else(|| {
-                let mut available = String::from("Available attendance types:\n");
-                for t in &self.types {
-                    let en = t
-                        .name_en
-                        .as_deref()
-                        .map(|s| format!(" ({s})"))
-                        .unwrap_or_default();
-                    available.push_str(&format!("  {} — {}{}\n", t.code, t.name_he, en));
-                }
-                anyhow::anyhow!("Unknown attendance type '{name}'.\n{available}")
-            })
     }
 
     /// Print a formatted table of all attendance types.
