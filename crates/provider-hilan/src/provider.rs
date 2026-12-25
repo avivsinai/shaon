@@ -315,11 +315,20 @@ impl HilanProvider {
             .unwrap_or(&steps[steps.len() - 1])
             .1
             .day;
+        let attendance_type = applied
+            .attendance_type
+            .clone()
+            .filter(|_| applied.attendance_type_code == change.attendance_type_code)
+            .or_else(|| Some(WORK_FROM_HOME_TYPE_NAME.to_string()));
+        let notes: Vec<&str> = steps
+            .iter()
+            .filter_map(|(_, step)| step.day.note.as_deref())
+            .collect();
         let day = WriteDay {
             attendance_type_code: change.attendance_type_code.clone(),
-            attendance_type: Some(WORK_FROM_HOME_TYPE_NAME.to_string()),
+            attendance_type,
             replaces: attendance::replaced_by_steps(steps.iter().map(|(_, step)| step)),
-            note: final_step.day.note.clone(),
+            note: (!notes.is_empty()).then(|| notes.join(" ")),
             ..applied.clone()
         };
 

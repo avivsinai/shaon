@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - Declare Rust 1.89.0 as the minimum supported version, required by the locked dependencies.
 - The CLI and the MCP server build their JSON from the same code. MCP `shaon_salary` shows 2 months by default, as `payroll salary` does; it showed 3.
-- **Breaking:** a write preview shows the facts to confirm: one row per day with the type, times and project, and the reports that the write deletes (such as leave) or updates. The raw form payload is now only in CLI `--verbose`. JSON fields:
+- **Breaking:** a write preview shows the facts to confirm: one row per day with the type, times and project, and the reports that the write deletes (such as leave) or updates. The raw form payload is no longer in these responses; CLI `--verbose` adds it. JSON fields:
   - `attendance report today`, `day` and `range`, `attendance resolve`, and MCP `shaon_clock_in`, `shaon_clock_out`, `shaon_fill` and `shaon_resolve` return the same object: `action`, `mode`, `executed`, `employee_id`, `days`. A row of `days` has `date`, `attendance_type_code`, `attendance_type`, `entry_time`, `exit_time`, `project`, `replaces` and, when something is not known, `note`.
   - Removed from these responses: `summary`, `url`, `button_name`, `button_value` and `payload_display` in the CLI (now in `provider_debug` with `--verbose`), and `resolved_project` and `resolved_project_id` in `attendance report today`; `summary`, `url`, `button` and `payload_display` in MCP; and `from`, `to`, `entry`, `exit`, `days_processed`, `execute` and `results` in `shaon_fill`.
   - `attendance report range` prints one object. It printed an array with one object per day.

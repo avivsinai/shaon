@@ -3999,6 +3999,23 @@ mod tests {
             Some(3)
         );
 
+        let day = &preview.day;
+        assert_eq!(day.attendance_type.as_deref(), Some("work from home"));
+        let replaced: Vec<_> = day
+            .replaces
+            .iter()
+            .flatten()
+            .map(|report| (report.action, report.attendance_type.as_deref()))
+            .collect();
+        assert_eq!(
+            replaced,
+            [
+                (hr_core::ReplaceAction::Delete, Some("vacation")),
+                (hr_core::ReplaceAction::Update, Some("work day")),
+            ]
+        );
+        assert!(day.note.as_deref().unwrap_or("").contains("error form"));
+
         let requests = recorded.lock().unwrap();
         assert_eq!(requests.len(), 9);
 
