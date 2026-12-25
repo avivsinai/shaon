@@ -3587,6 +3587,7 @@ mod tests {
             .await
             .expect_err("no proof of the save");
         assert_eq!(err.code, "attendance_submit_outcome_unknown", "{err}");
+        assert_eq!(err.message.matches("outcome unknown").count(), 1, "{err}");
     }
 
     #[tokio::test]

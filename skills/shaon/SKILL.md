@@ -54,8 +54,8 @@ shaon attendance report day 2026-09-03 --type regular --hours 09:00-17:30 --exec
 `shaon attendance auto-fill` fills every missing day of the month and skips
 reported days. For only some missing days, use `shaon attendance report day`.
 `shaon attendance report range` (MCP `shaon_fill`) also skips reported days and
-lists them in `skipped` with their current report: show them to the user. Only
-when the user asks to replace those reports, preview again with
+holidays and lists them in `skipped` with their current report: show them to the
+user. Only when the user asks to replace those reports, preview again with
 `--replace-reported` (MCP `replace_reported: true`) and show `replaces` for each
 day, including reported hours and leave. Before a range correction, resolve
 weekends, holidays, leave, and partial days instead of assuming identical work

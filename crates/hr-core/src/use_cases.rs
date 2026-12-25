@@ -66,7 +66,7 @@ pub struct FillRangeOptions {
     pub hours: Option<(String, String)>,
     pub project: Option<String>,
     pub include_weekends: bool,
-    /// Also write the days that already have a report. Without it, they are skipped.
+    /// Also write the days that already have a report, and holidays. Without it, they are skipped.
     pub replace_reported: bool,
     pub mode: WriteMode,
 }
@@ -74,7 +74,7 @@ pub struct FillRangeOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FillRangeResult {
     pub previews: Vec<WritePreview>,
-    /// The days left as they are, because they already have a report.
+    /// The days left as they are: they have a report, or they are holidays.
     pub skipped: Vec<CalendarDay>,
 }
 
@@ -297,7 +297,7 @@ async fn split_reported_days<P: AttendanceProvider>(
                 return Err(ProviderError::new(
                     "calendar_day_missing",
                     format!(
-                        "The calendar does not list {date}, so it is not known whether the day has a report. Nothing was written."
+                        "The calendar does not list {date}, so it is not known whether the day has a report. Nothing was written. With --replace-reported (MCP replace_reported), the preview shows what each day replaces."
                     ),
                 ))
             }

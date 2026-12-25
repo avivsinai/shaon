@@ -868,7 +868,7 @@ async fn auto_fill_stops_on_unknown_save_outcome_with_progress_details() {
     assert_eq!(err.code, "attendance_submit_outcome_unknown");
     assert_eq!(provider.calls, 1, "auto_fill must not submit another day");
     assert!(err.message.contains("2026-04-05"));
-    assert!(err.message.contains("outcome unknown"));
+    assert_eq!(err.message.matches("outcome unknown").count(), 1, "{err}");
     let details = err.details.expect("unknown save must include progress");
     assert_eq!(details["completed_days"].as_array().unwrap().len(), 0);
     assert_eq!(details["stopped_before_date"], "2026-04-06 Mon");

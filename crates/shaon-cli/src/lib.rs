@@ -168,7 +168,7 @@ struct AttendanceReportRangeArgs {
     #[arg(long)]
     include_weekends: bool,
 
-    /// Also replace days that already have a report, such as hours or leave, instead of skipping them
+    /// Also write holidays and days that already have a report, such as hours or leave, instead of skipping them
     #[arg(long)]
     replace_reported: bool,
 
@@ -1366,7 +1366,7 @@ fn print_write(
         }
     }
     if !skipped.is_empty() {
-        println!("Skipped, already reported (--replace-reported replaces them):");
+        println!("Skipped, already reported or a holiday (--replace-reported writes them):");
     }
     for day in skipped {
         println!("  {}", render_skipped_day(day));
