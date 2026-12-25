@@ -222,13 +222,15 @@ struct ResendSmsResponse {
     code: Option<i32>,
 }
 
+pub(crate) const WRITE_OUTCOME_UNKNOWN: &str = "write outcome unknown: ";
+
 /// Hilan may have applied a state-changing request, but nothing it sent back proves it.
 #[derive(Debug)]
 pub(crate) struct WriteOutcomeUnknown(pub(crate) String);
 
 impl fmt::Display for WriteOutcomeUnknown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "write outcome unknown: {}", self.0)
+        write!(f, "{WRITE_OUTCOME_UNKNOWN}{}", self.0)
     }
 }
 
@@ -3585,6 +3587,7 @@ mod tests {
             .await
             .expect_err("no proof of the save");
         assert_eq!(err.code, "attendance_submit_outcome_unknown", "{err}");
+        assert_eq!(err.message.matches("outcome unknown").count(), 1, "{err}");
     }
 
     #[tokio::test]
@@ -3595,6 +3598,29 @@ mod tests {
             outcome.as_ref().is_ok_and(|preview| preview.executed),
             "the readback proves the save: {outcome:?}"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_failed_fix_target_lookup_names_the_http_status() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("fix-targets-http-status");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let (base_url, handle, _) = spawn_test_server(vec![
+            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ]);
+
+        let err = HilanProvider::from_client(build_test_client(base_url, true))
+            .fix_targets(Date::new(2026, 4, 1).unwrap())
+            .await
+            .expect_err("the lookup fails");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+
+        assert_eq!(err.code, "fix_targets_failed");
+        assert!(err.message.contains("HTTP 504"), "{err}");
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -4096,7 +4122,7 @@ mod tests {
         let employee_id = "460627";
         let (base_url, handle, _) = spawn_test_server(vec![
             http_response(
-                &error_wizard_form_html(employee_id),
+                &error_wizard_form_html(employee_id).replace("work from home", "remote work"),
                 "text/html; charset=utf-8",
             ),
             http_response(&bootstrap_response(employee_id, 27), "application/json"),
@@ -4118,6 +4144,10 @@ mod tests {
             (&day["attendance_type_code"], &day["replaces"]),
             (&serde_json::json!("120"), &serde_json::Value::Null),
             "the wizard clears the error with type 0, but the write ends as work from home"
+        );
+        assert_eq!(
+            day["attendance_type"], "remote work",
+            "the type name comes from Hilan's own list"
         );
         assert!(
             day["note"]

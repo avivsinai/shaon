@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - Declare Rust 1.89.0 as the minimum supported version, required by the locked dependencies.
 - The CLI and the MCP server build their JSON from the same code. MCP `shaon_salary` shows 2 months by default, as `payroll salary` does; it showed 3.
+- **Breaking:** `attendance report range` and MCP `shaon_fill` skip holidays and the days that have a report or an error, as auto-fill does, and list them in `skipped` with their current report. They used to replace reported hours and delete leave. To replace those reports, pass `--replace-reported` or MCP `replace_reported: true`; `replaces` then names each replaced report, in the preview and in the result. A day that Hilan's calendar does not list fails with `calendar_day_missing` before any write.
 - **Breaking:** a write preview shows the facts to confirm: one row per day with the type, times and project, and the reports that the write deletes (such as leave) or updates. The raw form payload is no longer in these responses; CLI `--verbose` adds it. JSON fields:
   - `attendance report today`, `day` and `range`, `attendance resolve`, and MCP `shaon_clock_in`, `shaon_clock_out`, `shaon_fill` and `shaon_resolve` return the same object: `action`, `mode`, `executed`, `employee_id`, `days`. A row of `days` has `date`, `attendance_type_code`, `attendance_type`, `entry_time`, `exit_time`, `project`, `replaces` and, when something is not known, `note`.
   - Removed from these responses: `url`, `button_name`, `button_value` and `payload_display` in the CLI (now in `provider_debug` with `--verbose`), `summary` in `attendance report day` and `range` and in `attendance resolve`, and `resolved_project` and `resolved_project_id` in `attendance report today`; `summary`, `url`, `button` and `payload_display` in MCP; and `from`, `to`, `entry`, `exit`, `days_processed`, `execute` and `results` in `shaon_fill`.
@@ -29,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--type` and the MCP `type` accept only a code or a name from `attendance types`; the other values fail with `unknown_attendance_type` before any write, and the error lists the available types. Only `attendance report today` checked a number; the other writes sent any number, or an empty value, to Hilan. So a code now needs the type list, as a name does: when the 24-hour cache is old, the command first loads the list, and fails if it cannot. The `attendance_type` of an auto-fill result is now the name also when the type was given as a code.
 - With `--json`, a malformed date, month or time, an inverted date range, `attendance auto-fill` without `--type` or `--hours`, and a day without exactly one error to resolve print an `error` object with a code. They used to print text on stderr.
 - `attendance report today` uses the same write path as `attendance report day`, so its failures have a code, such as `attendance_submit_failed`.
+- `attendance overview`, `attendance errors`, MCP `shaon_overview` and `shaon_errors` warn with `attendance_types_failed` and the cause when the attendance types cannot be loaded. The list used to be empty without a reason.
+- Errors and warnings from a failed read, such as `fix_targets_failed`, name the cause, for example the HTTP status. They used to name only the step that failed.
+- An error for a save with an unknown outcome says it once. The text used to repeat itself.
+- A time with one minute digit, such as `9:5`, is refused with `invalid_time`.
+- The preview of `attendance resolve` and MCP `shaon_resolve` for a missing report shows the name that Hilan gives to the type. It used to show "work from home" for type 120 in every organization.
+- `attendance report range --execute` and MCP `shaon_fill` with no day to write return `executed: true`, which agrees with `mode: "executed"`. They used to return `false`.
 - On Linux, `shaon auth`, the missing-password errors and the docs say that a reboot clears the stored login, and name the way to keep it: `SHAON_PASSWORD` with `SHAON_MASTER_KEY`.
 
 ## [0.14.11] - 2026-12-16

@@ -51,7 +51,7 @@ pub fn parse_month_or_previous(value: Option<&str>) -> Result<Date, ProviderErro
     }
 }
 
-/// Whether `value` is a time of day in HH:MM format.
+/// Whether `value` is a time of day in HH:MM format. Hilan also shows `9:07`.
 pub fn is_time_pattern(value: &str) -> bool {
     let part = |part: &str, limit: u32| {
         part.len() <= 2
@@ -60,7 +60,7 @@ pub fn is_time_pattern(value: &str) -> bool {
     };
     value
         .split_once(':')
-        .is_some_and(|(hour, minute)| part(hour, 24) && part(minute, 60))
+        .is_some_and(|(hour, minute)| part(hour, 24) && minute.len() == 2 && part(minute, 60))
 }
 
 pub fn parse_time(value: &str) -> Result<String, ProviderError> {
@@ -253,6 +253,9 @@ pub struct WriteResponse<'a> {
     pub executed: bool,
     pub employee_id: Option<&'a str>,
     pub days: Vec<&'a WriteDay>,
+    /// The days that a range left as they are: holidays, and days that have a report or an error.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<StatusDay>,
     /// The raw provider requests, only when the caller asks for them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_debug: Option<Vec<&'a serde_json::Value>>,
@@ -262,6 +265,7 @@ pub fn build_write_response<'a>(
     action: &'a str,
     mode: WriteMode,
     previews: &'a [WritePreview],
+    skipped: &[CalendarDay],
     with_provider_debug: bool,
 ) -> WriteResponse<'a> {
     WriteResponse {
@@ -271,11 +275,12 @@ pub fn build_write_response<'a>(
         } else {
             "dry_run"
         },
-        executed: !previews.is_empty() && previews.iter().all(|preview| preview.executed),
+        executed: mode.should_execute() && previews.iter().all(|preview| preview.executed),
         employee_id: previews
             .first()
             .and_then(|preview| preview.debug_field("employee_id")),
         days: previews.iter().map(|preview| &preview.day).collect(),
+        skipped: skipped.iter().map(status_day_from_calendar_day).collect(),
         provider_debug: with_provider_debug.then(|| {
             previews
                 .iter()
@@ -576,6 +581,22 @@ mod tests {
     }
 
     #[test]
+    fn a_time_needs_two_minute_digits() {
+        assert_eq!(parse_time("9:05"), Ok("9:05".to_string()));
+        assert_eq!(
+            parse_time("9:5").map_err(|err| err.code),
+            Err("invalid_time".into())
+        );
+    }
+
+    #[test]
+    fn an_executed_write_without_days_agrees_with_its_mode() {
+        let response = build_write_response("fill", WriteMode::Execute, &[], &[], false);
+
+        assert_eq!((response.mode, response.executed), ("executed", true));
+    }
+
+    #[test]
     fn a_write_response_has_the_raw_request_only_when_asked() {
         let previews = [WritePreview {
             executed: false,
@@ -594,6 +615,7 @@ mod tests {
                 "fill",
                 WriteMode::DryRun,
                 &previews,
+                &[],
                 verbose,
             ))
             .unwrap()
