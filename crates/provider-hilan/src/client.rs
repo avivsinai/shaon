@@ -1254,6 +1254,7 @@ impl HilanClient {
             let result = build_request(&self.client)
                 .send()
                 .await
+                .map_err(without_request_url)
                 .with_context(|| label.to_string());
 
             match result {
@@ -1310,6 +1311,7 @@ impl HilanClient {
                 .get(url)
                 .send()
                 .await
+                .map_err(without_request_url)
                 .with_context(|| label.to_string());
 
             match result {
@@ -2075,6 +2077,16 @@ fn percent_diff(previous: u64, current: u64) -> Option<f64> {
     } else {
         Some((current as f64 - previous as f64) / previous as f64 * 100.0)
     }
+}
+
+/// Strip the request URL from a `reqwest` error before it enters the error chain.
+///
+/// Personal-file URLs embed `UserId = org ID + username`, and `reqwest`'s
+/// `Display`/`Debug` print the full URL on transport errors. The label kept by
+/// the caller already says which document failed; the URL adds only the user
+/// ID.
+fn without_request_url(err: reqwest::Error) -> reqwest::Error {
+    err.without_url()
 }
 
 /// Check whether an error is transient (connection reset, timeout, etc.)
@@ -6036,5 +6048,64 @@ mod tests {
         drop(requests);
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Which personal-file download a regression test exercises.
+    #[derive(Clone, Copy)]
+    enum DownloadKind {
+        Payslip,
+        Form106,
+    }
+
+    /// A dropped connection on a personal-file download must produce an error
+    /// chain (Display and Debug) that carries the label but never the user ID
+    /// (org ID + username) embedded in the request URL.
+    async fn personal_file_transport_error_hides_user_id(download: DownloadKind) {
+        let user_id = "432112345"; // org 4321 + username 12345
+        let bootstrap = r#"{"PrincipalUser":{"UserId":"432112345","EmployeeId":1,"Name":"Test","IsManager":false},"OrganizationId":"4321"}"#;
+        // The mock server answers only the bootstrap ASMX call, then exits and
+        // drops its listener, so the PDF GET fails with a connect error whose
+        // reqwest Display embeds the full request URL.
+        let (base_url, server, _requests) =
+            spawn_test_server(vec![http_response(bootstrap, "application/json")]);
+        let mut client = build_test_client(base_url, true);
+        let err = match download {
+            DownloadKind::Payslip => client
+                .payslip_pdf_bytes(jiff::civil::date(2026, 5, 1))
+                .await
+                .expect_err("dropped connection must fail the payslip download"),
+            DownloadKind::Form106 => client
+                .password_protected_form106_bytes(2026)
+                .await
+                .expect_err("dropped connection must fail the Form 106 download"),
+        };
+        server.join().unwrap();
+
+        let display = format!("{err:#}");
+        let debug = format!("{err:?}");
+        for (form, text) in [("Display", display.as_str()), ("Debug", debug.as_str())] {
+            assert!(
+                !text.contains(user_id),
+                "{form} error chain must not contain the user ID: {text}"
+            );
+        }
+        let label = match download {
+            DownloadKind::Payslip => "Payslip 2026-05",
+            DownloadKind::Form106 => "Form 106 2026",
+        };
+        assert!(
+            display.contains(label),
+            "Display error chain must keep the document label: {display}"
+        );
+    }
+
+    #[tokio::test]
+    async fn payslip_transport_error_does_not_leak_user_id() {
+        personal_file_transport_error_hides_user_id(DownloadKind::Payslip).await;
+    }
+
+    #[tokio::test]
+    async fn form106_transport_error_does_not_leak_user_id() {
+        personal_file_transport_error_hides_user_id(DownloadKind::Form106).await;
     }
 }
