@@ -1,15 +1,11 @@
 use anyhow::{Context, Result};
+use hr_core::ReportTable;
 use scraper::{Html, Selector};
-use serde::Serialize;
 
 use crate::client::HilanClient;
 
-/// A parsed HTML table from a Hilan report page.
-#[derive(Debug, Serialize)]
-pub struct ReportTable {
-    pub headers: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-}
+pub const SHEET_REPORT_PATH: &str = "/Hilannetv2/Attendance/HoursAnalysis.aspx";
+pub const CORRECTIONS_REPORT_PATH: &str = "/Hilannetv2/Attendance/HoursReportLog.aspx";
 
 /// Fetch a named report and parse its HTML table.
 pub async fn fetch_report(client: &mut HilanClient, report_name: &str) -> Result<ReportTable> {
@@ -114,7 +110,11 @@ fn extract_table(table_el: scraper::ElementRef<'_>) -> Result<ReportTable> {
         }
     }
 
-    Ok(ReportTable { headers, rows })
+    Ok(ReportTable {
+        name: String::new(),
+        headers,
+        rows,
+    })
 }
 
 /// Collect visible text from a table cell, trimming whitespace.

@@ -4,14 +4,15 @@ use hr_core::{
     AbsenceProvider, AbsenceSymbol, AnnualDocumentDownload, AttendanceChange, AttendanceProvider,
     DocumentDownload, FixTarget, MonthCalendar, PayslipProvider, ProviderError, ReportProvider,
     ReportSpec, ReportTable, SalaryProvider, SalarySummary, TaxFormProvider, UserIdentity,
-    WriteMode, WritePreview,
+    WriteDay, WriteMode, WritePreview,
 };
 use jiff::civil::Date;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::api;
-use crate::attendance::{self, AttendanceSubmit};
+use crate::attendance;
 use crate::client::HilanClient;
 use crate::config::Config;
 use crate::ontology;
@@ -24,6 +25,7 @@ pub struct HilanProvider {
 const MISSING_REPORT_ERROR_TYPE: &str = "63";
 const WORK_FROM_HOME_TYPE_CODE: &str = "120";
 const WORK_DAY_TYPE_CODE: &str = "0";
+const WIZARD_THEN_CALENDAR_NOTE: &str = "the follow-up calendar delete/apply steps depend on the post-clear Hilan state and are determined only during --execute.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixStrategy {
@@ -190,24 +192,7 @@ impl HilanProvider {
     pub async fn status_calendar(&mut self, month: Date) -> Result<MonthCalendar, ProviderError> {
         attendance::read_status_calendar(&mut self.client, month)
             .await
-            .map(Into::into)
             .map_err(|err| Self::provider_error("calendar_read_failed", err))
-    }
-
-    fn change_to_submit(change: &AttendanceChange) -> AttendanceSubmit {
-        AttendanceSubmit {
-            date: change.date,
-            attendance_type_code: change.attendance_type_code.clone(),
-            entry_time: change.entry_time.clone(),
-            exit_time: change.exit_time.clone(),
-            comment: change.comment.clone(),
-            project: change.project.clone(),
-            project_exact_id: change.project_exact_id,
-            clear_entry: change.clear_entry,
-            clear_exit: change.clear_exit,
-            clear_comment: change.clear_comment,
-            default_work_day: change.use_default_attendance_type,
-        }
     }
 
     fn fix_params(target: &FixTarget) -> Result<(String, String), ProviderError> {
@@ -265,7 +250,7 @@ impl HilanProvider {
                 }),
             );
         }
-        ProviderError::new(code, err.to_string())
+        ProviderError::new(code, format!("{err:#}"))
     }
 
     fn provider_error(code: &'static str, err: anyhow::Error) -> ProviderError {
@@ -293,7 +278,7 @@ impl HilanProvider {
         ProviderError::new(code, format!("{err:#}"))
     }
 
-    fn fix_strategy(error_type: &str, submit: &AttendanceSubmit) -> FixStrategy {
+    fn fix_strategy(error_type: &str, submit: &AttendanceChange) -> FixStrategy {
         if error_type == MISSING_REPORT_ERROR_TYPE
             && submit.attendance_type_code.as_deref() == Some(WORK_FROM_HOME_TYPE_CODE)
         {
@@ -303,18 +288,20 @@ impl HilanProvider {
         }
     }
 
-    fn error_clear_submit(submit: &AttendanceSubmit) -> AttendanceSubmit {
+    fn error_clear_submit(submit: &AttendanceChange) -> AttendanceChange {
         let mut clear_submit = submit.clone();
         clear_submit.attendance_type_code = Some(WORK_DAY_TYPE_CODE.to_string());
-        clear_submit.default_work_day = false;
+        clear_submit.use_default_attendance_type = false;
         clear_submit
     }
 
     fn preview_with_steps(
         steps: &[(&'static str, attendance::SubmitPreview)],
         action: &str,
-        date: Date,
+        change: &AttendanceChange,
+        type_names: &BTreeMap<String, String>,
     ) -> WritePreview {
+        let date = change.date;
         let final_step = &steps[steps.len() - 1].1;
         let step_refs: Vec<(&str, &attendance::SubmitPreview)> = steps
             .iter()
@@ -322,7 +309,36 @@ impl HilanProvider {
             .collect();
         let payload_display = attendance::render_step_list(&step_refs);
 
+        // The wizard step posts a work day; the write ends with the requested type.
+        let applied = &steps
+            .iter()
+            .rfind(|(_, step)| step.day.attendance_type_code.is_some())
+            .unwrap_or(&steps[steps.len() - 1])
+            .1
+            .day;
+        let attendance_type = applied
+            .attendance_type
+            .clone()
+            .filter(|_| applied.attendance_type_code == change.attendance_type_code)
+            .or_else(|| {
+                type_names
+                    .get(change.attendance_type_code.as_ref()?)
+                    .cloned()
+            });
+        let notes: Vec<&str> = steps
+            .iter()
+            .filter_map(|(_, step)| step.day.note.as_deref())
+            .collect();
+        let day = WriteDay {
+            attendance_type_code: change.attendance_type_code.clone(),
+            attendance_type,
+            replaces: attendance::replaced_by_steps(steps.iter().map(|(_, step)| step)),
+            note: (!notes.is_empty()).then(|| notes.join(" ")),
+            ..applied.clone()
+        };
+
         WritePreview {
+            day,
             executed: final_step.executed,
             summary: if final_step.executed {
                 format!("{action} {}", date.strftime("%Y-%m-%d"))
@@ -362,7 +378,6 @@ impl AttendanceProvider for HilanProvider {
     async fn month_calendar(&mut self, month: Date) -> Result<MonthCalendar, ProviderError> {
         attendance::read_calendar(&mut self.client, month)
             .await
-            .map(Into::into)
             .map_err(|err| Self::provider_error("calendar_read_failed", err))
     }
 
@@ -370,7 +385,7 @@ impl AttendanceProvider for HilanProvider {
         let subdomain = self.client.config().subdomain.clone();
         ontology::OrgOntology::load_or_sync(&mut self.client, &subdomain)
             .await
-            .map(|ontology| ontology.types.into_iter().map(Into::into).collect())
+            .map(|ontology| ontology.types)
             .map_err(|err| Self::provider_error("attendance_types_failed", err))
     }
 
@@ -396,8 +411,7 @@ impl AttendanceProvider for HilanProvider {
         change: &AttendanceChange,
         mode: WriteMode,
     ) -> Result<WritePreview, ProviderError> {
-        let submit = Self::change_to_submit(change);
-        attendance::submit_day(&mut self.client, &submit, mode.should_execute())
+        attendance::submit_day(&mut self.client, change, mode.should_execute())
             .await
             .map(|preview| {
                 Self::preview_with_summary(preview, "submitted attendance for", change.date)
@@ -411,12 +425,11 @@ impl AttendanceProvider for HilanProvider {
         change: &AttendanceChange,
         mode: WriteMode,
     ) -> Result<WritePreview, ProviderError> {
-        let submit = Self::change_to_submit(change);
         let (report_id, error_type) = Self::fix_params(target)?;
-        match Self::fix_strategy(&error_type, &submit) {
+        match Self::fix_strategy(&error_type, change) {
             FixStrategy::ErrorWizardOnly => attendance::fix_error_day(
                 &mut self.client,
-                &submit,
+                change,
                 &report_id,
                 &error_type,
                 mode.should_execute(),
@@ -430,7 +443,7 @@ impl AttendanceProvider for HilanProvider {
                 // Resolve any requested project once up front so a bad code fails
                 // before step 1 and the calendar follow-up never performs a second
                 // network lookup after deletes have committed.
-                let resolved_project = match &submit.project {
+                let resolved_project = match &change.project {
                     Some(query) => {
                         self.client.ensure_authenticated().await.map_err(|err| {
                             Self::attendance_write_error("attendance_fix_failed", err)
@@ -443,7 +456,7 @@ impl AttendanceProvider for HilanProvider {
                             change.date,
                             &bootstrap.user_id,
                             query,
-                            submit.project_exact_id,
+                            change.project_exact_id,
                         )
                         .await
                         .map_err(|err| {
@@ -454,8 +467,8 @@ impl AttendanceProvider for HilanProvider {
                     None => None,
                 };
 
-                let clear_submit = Self::error_clear_submit(&submit);
-                let mut clear_preview = attendance::fix_error_day_with_project(
+                let clear_submit = Self::error_clear_submit(change);
+                let (mut clear_preview, type_names) = attendance::fix_error_day_with_project(
                     &mut self.client,
                     &clear_submit,
                     resolved_project.as_ref(),
@@ -466,25 +479,27 @@ impl AttendanceProvider for HilanProvider {
                 .await
                 .with_context(|| {
                     format!(
-                        "clear Hilan missing-report error before applying work from home for {}",
+                        "clear Hilan missing-report error before applying the requested type for {}",
                         change.date.strftime("%Y-%m-%d")
                     )
                 })
                 .map_err(|err| Self::attendance_write_error("attendance_fix_failed", err))?;
 
                 if !mode.should_execute() {
-                    clear_preview.payload_display.push_str(
-                        "\n\nNote: the follow-up calendar delete/apply steps depend on the post-clear Hilan state and are determined only during --execute.",
-                    );
+                    clear_preview
+                        .payload_display
+                        .push_str(&format!("\n\nNote: {WIZARD_THEN_CALENDAR_NOTE}"));
+                    clear_preview.day.note = Some(WIZARD_THEN_CALENDAR_NOTE.to_string());
                     let steps = [("clear the Hilan error via the error wizard", clear_preview)];
                     return Ok(Self::preview_with_steps(
                         &steps,
                         "fixed attendance error for",
-                        change.date,
+                        change,
+                        &type_names,
                     ));
                 }
 
-                let desired_type_code = submit
+                let desired_type_code = change
                     .attendance_type_code
                     .as_deref()
                     .expect("work from home fix requires an attendance type");
@@ -532,7 +547,7 @@ impl AttendanceProvider for HilanProvider {
                 };
 
                 if let Err(err) =
-                    attendance::validate_calendar_project_target(&calendar_context, &submit)
+                    attendance::validate_calendar_project_target(&calendar_context, change)
                 {
                     return Err(partial_commit_error(
                         change.date,
@@ -562,7 +577,7 @@ impl AttendanceProvider for HilanProvider {
                         &mut self.client,
                         calendar_context,
                         desired_type_code,
-                        submit.project.is_some().then_some(&submit),
+                        change.project.is_some().then_some(change),
                         mode.should_execute(),
                     )
                     .await
@@ -617,7 +632,7 @@ impl AttendanceProvider for HilanProvider {
                 }));
                 calendar_context = refreshed_context;
 
-                let skip_submit = submit.project.is_none()
+                let skip_submit = change.project.is_none()
                     && attendance::has_matching_report(&calendar_context, desired_type_code);
 
                 if skip_submit {
@@ -628,7 +643,7 @@ impl AttendanceProvider for HilanProvider {
                 } else {
                     match attendance::submit_day_with_context_and_project(
                         &mut self.client,
-                        &submit,
+                        change,
                         resolved_project.as_ref(),
                         mode.should_execute(),
                         calendar_context,
@@ -670,7 +685,8 @@ impl AttendanceProvider for HilanProvider {
                 Ok(Self::preview_with_steps(
                     &steps,
                     "fixed attendance error for",
-                    change.date,
+                    change,
+                    &type_names,
                 ))
             }
         }
@@ -683,7 +699,6 @@ impl SalaryProvider for HilanProvider {
         self.client
             .salary(months)
             .await
-            .map(Into::into)
             .map_err(|err| Self::provider_error("salary_summary_failed", err))
     }
 }
@@ -734,18 +749,13 @@ impl ReportProvider for HilanProvider {
         match spec {
             ReportSpec::Named(name) => reports::fetch_report(&mut self.client, &name)
                 .await
-                .map(|table| ReportTable {
-                    name,
-                    headers: table.headers,
-                    rows: table.rows,
-                })
+                .map(|table| ReportTable { name, ..table })
                 .map_err(|err| Self::provider_error("report_fetch_failed", err)),
             ReportSpec::Path(path) => reports::fetch_table_from_url(&mut self.client, &path)
                 .await
                 .map(|table| ReportTable {
                     name: path,
-                    headers: table.headers,
-                    rows: table.rows,
+                    ..table
                 })
                 .map_err(|err| Self::provider_error("report_fetch_failed", err)),
         }
@@ -755,33 +765,6 @@ impl ReportProvider for HilanProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn change_to_submit_keeps_semantic_fields_and_disables_default_work_day() {
-        let change = AttendanceChange {
-            date: Date::new(2026, 4, 10).unwrap(),
-            attendance_type_code: Some("0".to_string()),
-            use_default_attendance_type: false,
-            entry_time: Some("09:00".to_string()),
-            exit_time: Some("18:00".to_string()),
-            comment: Some("office".to_string()),
-            project: None,
-            project_exact_id: false,
-            clear_entry: false,
-            clear_exit: false,
-            clear_comment: false,
-        };
-
-        let submit = HilanProvider::change_to_submit(&change);
-
-        assert_eq!(submit.date, change.date);
-        assert_eq!(submit.attendance_type_code, change.attendance_type_code);
-        assert_eq!(submit.entry_time, change.entry_time);
-        assert_eq!(submit.exit_time, change.exit_time);
-        assert_eq!(submit.comment, change.comment);
-        assert!(!submit.default_work_day);
-    }
 
     #[test]
     fn fix_params_prefer_explicit_metadata() {
@@ -832,7 +815,7 @@ mod tests {
 
     #[test]
     fn missing_report_wfh_uses_two_step_fix_strategy() {
-        let submit = AttendanceSubmit {
+        let submit = AttendanceChange {
             date: Date::new(2026, 4, 9).unwrap(),
             attendance_type_code: Some(WORK_FROM_HOME_TYPE_CODE.to_string()),
             entry_time: Some("09:00".to_string()),
@@ -843,7 +826,7 @@ mod tests {
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
 
         assert_eq!(
@@ -854,7 +837,7 @@ mod tests {
 
     #[test]
     fn non_wfh_fixes_stay_on_error_wizard() {
-        let submit = AttendanceSubmit {
+        let submit = AttendanceChange {
             date: Date::new(2026, 4, 9).unwrap(),
             attendance_type_code: Some("481".to_string()),
             entry_time: None,
@@ -865,7 +848,7 @@ mod tests {
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
 
         assert_eq!(
@@ -1004,6 +987,7 @@ mod tests {
             resolved_project: None,
             resolved_project_id: None,
             executed: true,
+            day: WriteDay::default(),
         };
 
         let step = PartialCommitStep::committed_from_preview(
@@ -1022,7 +1006,7 @@ mod tests {
 
     #[test]
     fn error_clear_submit_rewrites_work_from_home_to_work_day() {
-        let submit = AttendanceSubmit {
+        let submit = AttendanceChange {
             date: Date::new(2026, 4, 9).unwrap(),
             attendance_type_code: Some(WORK_FROM_HOME_TYPE_CODE.to_string()),
             entry_time: Some("09:00".to_string()),
@@ -1033,7 +1017,7 @@ mod tests {
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
 
         let cleared = HilanProvider::error_clear_submit(&submit);
@@ -1045,7 +1029,7 @@ mod tests {
         assert_eq!(cleared.entry_time, submit.entry_time);
         assert_eq!(cleared.exit_time, submit.exit_time);
         assert_eq!(cleared.comment, submit.comment);
-        assert!(!cleared.default_work_day);
+        assert!(!cleared.use_default_attendance_type);
     }
 
     #[test]

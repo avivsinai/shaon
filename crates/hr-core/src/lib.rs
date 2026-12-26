@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod frontend;
 pub mod use_cases;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +101,47 @@ pub struct AttendanceChange {
     pub clear_comment: bool,
 }
 
+impl AttendanceChange {
+    /// Report the entry time; without a type, use the provider's default one.
+    pub fn clock_in(
+        date: Date,
+        attendance_type_code: Option<String>,
+        time: String,
+        project: Option<String>,
+    ) -> Self {
+        Self {
+            date,
+            use_default_attendance_type: attendance_type_code.is_none(),
+            attendance_type_code,
+            entry_time: Some(time),
+            exit_time: None,
+            comment: None,
+            project,
+            project_exact_id: false,
+            clear_entry: false,
+            clear_exit: false,
+            clear_comment: false,
+        }
+    }
+
+    /// Report the exit time on the row that the clock-in created.
+    pub fn clock_out(date: Date, time: String) -> Self {
+        Self {
+            date,
+            attendance_type_code: None,
+            use_default_attendance_type: false,
+            entry_time: None,
+            exit_time: Some(time),
+            comment: None,
+            project: None,
+            project_exact_id: false,
+            clear_entry: false,
+            clear_exit: false,
+            clear_comment: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WriteMode {
     DryRun,
@@ -112,10 +154,46 @@ impl WriteMode {
     }
 }
 
+/// The facts to confirm before a write: the day as it will be, and what is there now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriteDay {
+    pub date: Date,
+    pub attendance_type_code: Option<String>,
+    pub attendance_type: Option<String>,
+    pub entry_time: Option<String>,
+    pub exit_time: Option<String>,
+    pub project: Option<String>,
+    /// The reports that the write deletes or updates. `None` when they are not known.
+    pub replaces: Option<Vec<ReplacedReport>>,
+    /// Why `replaces` is missing or can be incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceAction {
+    Delete,
+    Update,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplacedReport {
+    pub action: ReplaceAction,
+    pub attendance_type_code: Option<String>,
+    pub attendance_type: Option<String>,
+    /// The report covers a range of days, not only this day.
+    pub multi_day: bool,
+    pub entry_time: Option<String>,
+    pub exit_time: Option<String>,
+    pub project: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WritePreview {
     pub executed: bool,
     pub summary: String,
+    pub day: WriteDay,
     pub provider_debug: Option<serde_json::Value>,
 }
 

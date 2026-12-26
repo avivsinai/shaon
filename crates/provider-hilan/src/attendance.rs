@@ -2,6 +2,10 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::LazyLock;
 
 use anyhow::{anyhow, bail, Context, Result};
+use hr_core::{
+    frontend::is_time_pattern, AttendanceChange, AttendanceSource, CalendarDay, MonthCalendar,
+    ReplaceAction, ReplacedReport, WriteDay,
+};
 use jiff::{
     civil::{date, Date},
     Timestamp,
@@ -11,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::{
     format_form_fields_for_display, shift_month, HilanClient, WriteOutcomeUnknown,
+    WRITE_OUTCOME_UNKNOWN,
 };
 
 // Pre-compiled scraper selectors. Building a Selector allocates, so cache the
@@ -112,6 +117,7 @@ pub(crate) struct CalendarSubmitContext {
     pub reports: Vec<CalendarExistingReport>,
     pub picker_rows: std::collections::BTreeSet<String>,
     pub reports_verified: bool,
+    pub type_names: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +129,10 @@ pub(crate) struct CalendarExistingReport {
     pub symbol_name: Option<String>,
     pub is_absence: bool,
     pub report_date_iso_utc: String,
+    pub is_range: bool,
+    pub entry_time: Option<String>,
+    pub exit_time: Option<String>,
+    pub project_id: Option<String>,
 }
 
 // A row slot is reusable. Confirm the DOM control values against the unique
@@ -161,7 +171,7 @@ fn verify_saved_calendar_row(
     short_employee_id: u32,
     row_name: &str,
     object_id: &str,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     project_id: Option<&str>,
 ) -> Result<Option<String>> {
     let (row, report) = parse_saved_grid_values(html, employee_id, submit.date, row_name)?;
@@ -175,10 +185,7 @@ fn verify_saved_calendar_row(
             submit.date
         );
     }
-    if submit
-        .effective_type_code()
-        .is_some_and(|code| row.symbol_code.as_deref() != Some(code))
-    {
+    if effective_type_code(submit).is_some_and(|code| row.symbol_code.as_deref() != Some(code)) {
         bail!(
             "Hilan did not confirm the requested attendance type for {}",
             submit.date
@@ -304,64 +311,12 @@ pub(crate) const TYPE_KEYWORDS: &[&str] = &[
     "מחלה",
 ];
 
-#[derive(Debug, Serialize)]
-pub struct CalendarDay {
-    pub date: Date,
-    pub day_name: String,
-    pub has_error: bool,
-    pub error_message: Option<String>,
-    pub entry_time: Option<String>,
-    pub exit_time: Option<String>,
-    pub attendance_type: Option<String>,
-    pub total_hours: Option<String>,
-    pub source: hr_core::AttendanceSource,
-}
-
-impl CalendarDay {
-    /// Whether this day counts as reported by the user or organization.
-    pub fn is_reported(&self) -> bool {
-        self.source == hr_core::AttendanceSource::UserReported
-            || self.source == hr_core::AttendanceSource::Holiday
-    }
-
-    pub fn is_auto_filled(&self) -> bool {
-        self.source == hr_core::AttendanceSource::SystemAutoFill
-    }
-
-    /// Whether this day falls on a work day (Sun-Thu, Israeli work week).
-    pub fn is_work_day(&self) -> bool {
-        !hr_core::is_weekend(self.date)
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct MonthCalendar {
-    pub month: Date,
-    pub employee_id: String,
-    pub days: Vec<CalendarDay>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AttendanceSubmit {
-    pub date: Date,
-    pub attendance_type_code: Option<String>,
-    pub entry_time: Option<String>,
-    pub exit_time: Option<String>,
-    pub comment: Option<String>,
-    pub project: Option<String>,
-    pub project_exact_id: bool,
-    pub clear_entry: bool,
-    pub clear_exit: bool,
-    pub clear_comment: bool,
-    pub default_work_day: bool,
-}
-
-impl AttendanceSubmit {
-    fn effective_type_code(&self) -> Option<&str> {
-        self.attendance_type_code
-            .as_deref()
-            .or(self.default_work_day.then_some("0"))
-    }
+/// The type code to post: the requested one, or a work day when only hours are reported.
+fn effective_type_code(submit: &AttendanceChange) -> Option<&str> {
+    submit
+        .attendance_type_code
+        .as_deref()
+        .or(submit.use_default_attendance_type.then_some("0"))
 }
 
 #[derive(Debug, Serialize)]
@@ -376,6 +331,7 @@ pub struct SubmitPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_project_id: Option<String>,
     pub executed: bool,
+    pub day: WriteDay,
 }
 
 /// Fetch and parse the attendance calendar for a given month.
@@ -777,9 +733,7 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
     let selected_days: Vec<String> = calendar
         .days
         .iter()
-        .filter(|day| {
-            day.total_hours.is_some() && day.source == hr_core::AttendanceSource::UserReported
-        })
+        .filter(|day| day.total_hours.is_some() && day.source == AttendanceSource::UserReported)
         .map(|day| calendar_selected_day_value(day.date))
         .collect();
     if selected_days.is_empty() {
@@ -832,9 +786,11 @@ pub async fn read_status_calendar(client: &mut HilanClient, month: Date) -> Resu
 fn merge_status_details(calendar: &mut MonthCalendar, html: &str) {
     let document = Html::parse_document(html);
     let row_selector = Selector::parse("tr").expect("valid table row selector");
-    for day in calendar.days.iter_mut().filter(|day| {
-        day.total_hours.is_some() && day.source == hr_core::AttendanceSource::UserReported
-    }) {
+    for day in calendar
+        .days
+        .iter_mut()
+        .filter(|day| day.total_hours.is_some() && day.source == AttendanceSource::UserReported)
+    {
         let day_prefix = day_field_prefix(&calendar.employee_id, day.date);
         let outer_prefix = format!("{}_row_", day_prefix.replace('$', "_"));
         let expected_date = format!("{:02}/{:02}", day.date.day(), day.date.month());
@@ -1022,7 +978,7 @@ fn parse_calendar_detail_rows_from_dom(document: &Html, month: Date) -> Vec<Cale
         let source = if attendance_type.is_some() || entry_time.is_some() || exit_time.is_some() {
             source_from_calendar_state("", None, attendance_type.as_deref())
         } else {
-            hr_core::AttendanceSource::Unreported
+            AttendanceSource::Unreported
         };
 
         days.push(CalendarDay {
@@ -1210,9 +1166,9 @@ fn try_parse_day_row(cells: &[String], month: Date) -> Option<CalendarDay> {
     let source = if let Some(attendance_type) = attendance_type.as_deref() {
         source_from_calendar_state("", None, Some(attendance_type))
     } else if entry_time.is_some() {
-        hr_core::AttendanceSource::UserReported
+        AttendanceSource::UserReported
     } else {
-        hr_core::AttendanceSource::Unreported
+        AttendanceSource::Unreported
     };
 
     Some(CalendarDay {
@@ -1354,9 +1310,9 @@ fn parse_calendar_grid(document: &Html, month: Date) -> Vec<CalendarDay> {
         }
 
         let source = if is_auto_filled {
-            hr_core::AttendanceSource::SystemAutoFill
+            AttendanceSource::SystemAutoFill
         } else if is_absence_day {
-            hr_core::AttendanceSource::UserReported
+            AttendanceSource::UserReported
         } else {
             source_from_calendar_state(td_class, title_value, attendance_type.as_deref())
         };
@@ -1482,16 +1438,13 @@ fn extract_day_number_strict(s: &str) -> Option<i8> {
     }
 }
 
-fn preferred_source(
-    left: hr_core::AttendanceSource,
-    right: hr_core::AttendanceSource,
-) -> hr_core::AttendanceSource {
-    fn priority(source: hr_core::AttendanceSource) -> u8 {
+fn preferred_source(left: AttendanceSource, right: AttendanceSource) -> AttendanceSource {
+    fn priority(source: AttendanceSource) -> u8 {
         match source {
-            hr_core::AttendanceSource::Unreported => 0,
-            hr_core::AttendanceSource::SystemAutoFill => 1,
-            hr_core::AttendanceSource::Holiday => 2,
-            hr_core::AttendanceSource::UserReported => 3,
+            AttendanceSource::Unreported => 0,
+            AttendanceSource::SystemAutoFill => 1,
+            AttendanceSource::Holiday => 2,
+            AttendanceSource::UserReported => 3,
         }
     }
 
@@ -1506,18 +1459,18 @@ fn source_from_calendar_state(
     td_class: &str,
     title_value: Option<&str>,
     attendance_type: Option<&str>,
-) -> hr_core::AttendanceSource {
+) -> AttendanceSource {
     if title_value.is_some() || attendance_type.is_some() {
         if td_class.contains("cHD")
             || td_class.contains("holiday")
             || is_holiday_text(title_value.or(attendance_type).unwrap_or_default())
         {
-            hr_core::AttendanceSource::Holiday
+            AttendanceSource::Holiday
         } else {
-            hr_core::AttendanceSource::UserReported
+            AttendanceSource::UserReported
         }
     } else {
-        hr_core::AttendanceSource::Unreported
+        AttendanceSource::Unreported
     }
 }
 
@@ -1531,69 +1484,9 @@ fn is_holiday_text(value: &str) -> bool {
             .any(|part| part == "ho" || part == "h.o")
 }
 
-/// Check if a string looks like a time (HH:MM).
-pub fn is_time_pattern(s: &str) -> bool {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-    let hour: u32 = match parts[0].parse() {
-        Ok(h) => h,
-        Err(_) => return false,
-    };
-    let minute: u32 = match parts[1].parse() {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    hour < 24 && minute < 60
-}
-
-/// Print only the error days from a calendar.
-pub fn print_errors(cal: &MonthCalendar) {
-    let error_days: Vec<&CalendarDay> = cal.days.iter().filter(|d| d.has_error).collect();
-
-    if error_days.is_empty() {
-        println!(
-            "No errors found for {} (employee {})",
-            cal.month.strftime("%Y-%m"),
-            cal.employee_id
-        );
-        return;
-    }
-
-    println!(
-        "Errors for {} (employee {}): {} day(s)",
-        cal.month.strftime("%Y-%m"),
-        cal.employee_id,
-        error_days.len()
-    );
-    println!();
-
-    let date_w = 10;
-    let day_w = 5;
-    let msg_w = 40;
-
-    println!(
-        "{:<date_w$}  {:<day_w$}  {:<msg_w$}",
-        "Date", "Day", "Error",
-    );
-    println!("{:-<date_w$}  {:-<day_w$}  {:-<msg_w$}", "", "", "",);
-
-    for day in &error_days {
-        let msg = day.error_message.as_deref().unwrap_or("missing report");
-
-        println!(
-            "{:<date_w$}  {:<day_w$}  {:<msg_w$}",
-            day.date.strftime("%Y-%m-%d"),
-            day.day_name,
-            msg,
-        );
-    }
-}
-
 pub async fn submit_day(
     client: &mut HilanClient,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     execute: bool,
 ) -> Result<SubmitPreview> {
     let context = load_calendar_submit_context(client, submit.date).await?;
@@ -1602,7 +1495,7 @@ pub async fn submit_day(
 
 pub(crate) async fn submit_day_with_context(
     client: &mut HilanClient,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     execute: bool,
     context: CalendarSubmitContext,
 ) -> Result<SubmitPreview> {
@@ -1611,7 +1504,7 @@ pub(crate) async fn submit_day_with_context(
 
 pub(crate) async fn submit_day_with_context_and_project(
     client: &mut HilanClient,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     pre_resolved_project: Option<&crate::api::ProjectItem>,
     execute: bool,
     mut context: CalendarSubmitContext,
@@ -1696,7 +1589,7 @@ pub(crate) async fn submit_day_with_context_and_project(
 
     match submit_result {
         Ok(preview) => Ok(compose_submit_preview_steps(
-            preview,
+            with_calendar_facts(preview, &context, &object_id),
             &steps,
             "apply the requested attendance via the calendar page",
         )),
@@ -1749,13 +1642,13 @@ pub(crate) async fn submit_day_with_context_and_project(
                     &row_name,
                     "שמירה",
                     execute,
-                    refreshed_context.fields,
+                    refreshed_context.fields.clone(),
                     SubmitPage::Calendar,
                 )
                 .await
                 .map_err(|err| with_delete_receipt(err, retry_deleted))?;
                 Ok(compose_submit_preview_steps(
-                    preview,
+                    with_calendar_facts(preview, &refreshed_context, &object_id),
                     &steps,
                     "apply the requested attendance via the calendar page",
                 ))
@@ -1765,6 +1658,70 @@ pub(crate) async fn submit_day_with_context_and_project(
         }
         Err(err) => Err(with_delete_receipt(err, deleted_count)),
     }
+}
+
+fn with_calendar_facts(
+    mut preview: SubmitPreview,
+    context: &CalendarSubmitContext,
+    object_id: &str,
+) -> SubmitPreview {
+    let day = &mut preview.day;
+    day.attendance_type = day
+        .attendance_type_code
+        .as_ref()
+        .and_then(|code| context.type_names.get(code).cloned());
+    day.replaces = Some(
+        context
+            .reports
+            .iter()
+            .filter(|report| object_id != EMPTY_OBJECT_ID && report.object_id == object_id)
+            .map(|report| replaced_report(context, report, ReplaceAction::Update))
+            .collect(),
+    );
+    if !context.reports_verified {
+        day.note = Some(
+            "Hilan's reports for this day could not be matched with certainty; what this write replaces can be wrong or incomplete.".to_string(),
+        );
+    }
+    preview
+}
+
+fn replaced_report(
+    context: &CalendarSubmitContext,
+    report: &CalendarExistingReport,
+    action: ReplaceAction,
+) -> ReplacedReport {
+    let project_key = format!(
+        "{}$cellOf_{FIELD_PROJECT}_{}$ctl00",
+        day_field_prefix(&context.employee_id, context.date),
+        extract_request_row_name(&report.row_name)
+    );
+    ReplacedReport {
+        action,
+        attendance_type_code: report.symbol_code.clone(),
+        attendance_type: report.symbol_name.clone(),
+        multi_day: report.is_range,
+        entry_time: report.entry_time.clone(),
+        exit_time: report.exit_time.clone(),
+        project: non_empty(context.fields.get(&project_key)).or_else(|| report.project_id.clone()),
+    }
+}
+
+fn non_empty(value: Option<&String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty()).cloned()
+}
+
+/// What all steps of one write replace, or `None` when no step knows it.
+pub(crate) fn replaced_by_steps<'a>(
+    steps: impl IntoIterator<Item = &'a SubmitPreview>,
+) -> Option<Vec<ReplacedReport>> {
+    steps
+        .into_iter()
+        .filter_map(|step| step.day.replaces.clone())
+        .reduce(|mut all, step| {
+            all.extend(step);
+            all
+        })
 }
 
 fn extract_request_row_name(delete_row_name: &str) -> &str {
@@ -1780,7 +1737,7 @@ fn extract_request_row_name(delete_row_name: &str) -> &str {
 /// grid markup, BEFORE deleting any conflicting absence rows.
 pub(crate) fn validate_calendar_project_target(
     context: &CalendarSubmitContext,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
 ) -> Result<()> {
     if submit.project.is_none() {
         return Ok(());
@@ -1841,7 +1798,7 @@ fn extract_picker_rows(
 
 fn calendar_submit_target<'a>(
     context: &'a CalendarSubmitContext,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
 ) -> Result<(&'a str, &'a str)> {
     // Preserve the existing row selection unchanged when `--project` is absent.
     if submit.project.is_none() {
@@ -1931,7 +1888,24 @@ pub(crate) async fn load_calendar_submit_context(
         reports,
         picker_rows,
         reports_verified,
+        type_names: attendance_type_names(&html),
     })
+}
+
+/// The type names that the selected day's own type lists show, by code.
+fn attendance_type_names(html: &str) -> BTreeMap<String, String> {
+    static TYPE_OPTIONS: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(r#"tr[id*="_EmployeeReports_row_"] select[name*="Symbol.SymbolId"] option"#)
+            .expect("valid selector")
+    });
+    Html::parse_document(html)
+        .select(&TYPE_OPTIONS)
+        .filter_map(|option| {
+            let name = option.text().collect::<String>().trim().to_string();
+            let code = option.value().attr("value")?;
+            (!code.is_empty() && !name.is_empty()).then(|| (code.to_string(), name))
+        })
+        .collect()
 }
 
 fn conflicting_absence_reports(
@@ -2011,6 +1985,15 @@ pub(crate) async fn delete_calendar_report(
         resolved_project: None,
         resolved_project_id: None,
         executed: execute,
+        day: WriteDay {
+            date: context.date,
+            replaces: Some(vec![replaced_report(
+                context,
+                report,
+                ReplaceAction::Delete,
+            )]),
+            ..Default::default()
+        },
     };
 
     if !execute {
@@ -2061,6 +2044,7 @@ pub(crate) async fn delete_calendar_report(
             reports,
             picker_rows,
             reports_verified,
+            type_names: context.type_names.clone(),
         },
         response_has_grid,
     ))
@@ -2100,7 +2084,7 @@ pub(crate) async fn delete_conflicting_absence_reports(
     client: &mut HilanClient,
     mut context: CalendarSubmitContext,
     desired_type_code: &str,
-    project_submit: Option<&AttendanceSubmit>,
+    project_submit: Option<&AttendanceChange>,
     execute: bool,
 ) -> Result<(Vec<SubmitPreview>, CalendarSubmitContext)> {
     let mut previews = Vec::new();
@@ -2206,13 +2190,14 @@ pub(crate) async fn delete_conflicting_absence_reports(
 
 pub async fn fix_error_day(
     client: &mut HilanClient,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     report_id: &str,
     error_type: &str,
     execute: bool,
 ) -> Result<SubmitPreview> {
-    let preview =
-        fix_error_day_with_project(client, submit, None, report_id, error_type, execute).await?;
+    let preview = fix_error_day_with_project(client, submit, None, report_id, error_type, execute)
+        .await?
+        .0;
     if execute {
         // The wizard accepts a save it ignored, so success means that the error is gone.
         let day = submit.date.strftime("%Y-%m-%d");
@@ -2233,14 +2218,15 @@ pub async fn fix_error_day(
     Ok(preview)
 }
 
+/// The preview, and the type names that the error form lists by code.
 pub(crate) async fn fix_error_day_with_project(
     client: &mut HilanClient,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     resolved_project: Option<&crate::api::ProjectItem>,
     report_id: &str,
     error_type: &str,
     execute: bool,
-) -> Result<SubmitPreview> {
+) -> Result<(SubmitPreview, BTreeMap<String, String>)> {
     let url = format!(
         "{}/Hilannetv2/EmployeeErrorHandling.aspx?date={}&reportId={}&errorType={}&HideStrip=1&HideEmployeeStrip=1",
         client.base_url,
@@ -2250,12 +2236,12 @@ pub(crate) async fn fix_error_day_with_project(
     );
 
     client.ensure_authenticated().await?;
-    let (_html, fields) = client
+    let (html, fields) = client
         .get_aspx_form(&url)
         .await
         .with_context(|| format!("load form for {}", submit.date.strftime("%Y-%m-%d")))?;
 
-    replay_submit_with_fields(
+    let mut preview = replay_submit_with_fields(
         client,
         &url,
         submit,
@@ -2267,7 +2253,18 @@ pub(crate) async fn fix_error_day_with_project(
         fields,
         SubmitPage::ErrorWizard,
     )
-    .await
+    .await?;
+    let type_names = attendance_type_names(&html);
+    let day = &mut preview.day;
+    day.attendance_type = day
+        .attendance_type_code
+        .as_ref()
+        .and_then(|code| type_names.get(code).cloned());
+    day.note = Some(
+        "The Hilan error form does not show which reports for this day the write replaces."
+            .to_string(),
+    );
+    Ok((preview, type_names))
 }
 
 async fn load_calendar_submit_form(
@@ -2346,7 +2343,7 @@ async fn load_calendar_submit_form(
 async fn replay_submit_with_fields(
     client: &mut HilanClient,
     url: &str,
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     resolved_project: Option<&crate::api::ProjectItem>,
     object_id: &str,
     row_name: &str,
@@ -2408,7 +2405,7 @@ async fn replay_submit_with_fields(
         overrides.push((exit_key.clone(), String::new()));
     }
 
-    if let Some(type_code) = submit.effective_type_code() {
+    if let Some(type_code) = effective_type_code(submit) {
         overrides.push((type_key.clone(), type_code.to_string()));
     }
 
@@ -2447,7 +2444,7 @@ async fn replay_submit_with_fields(
         };
         resolved_project_name = Some(resolved.name.clone());
         resolved_project_id = Some(resolved.id.clone());
-        overrides.push((project_text_key, resolved.name));
+        overrides.push((project_text_key.clone(), resolved.name));
         overrides.push((project_value_key, resolved.id));
     }
 
@@ -2516,6 +2513,18 @@ async fn replay_submit_with_fields(
         .collect();
 
     let payload_display = format_form_fields_for_display(&replay_fields, &override_refs);
+    let posted = |key: &str| {
+        let changed = overrides.iter().rev().find(|(name, _)| name == key);
+        non_empty(changed.map(|(_, value)| value).or(replay_fields.get(key)))
+    };
+    let day = WriteDay {
+        date: submit.date,
+        attendance_type_code: posted(&type_key),
+        entry_time: posted(&entry_key),
+        exit_time: posted(&exit_key),
+        project: posted(&project_text_key),
+        ..Default::default()
+    };
 
     if execute {
         let reply = client
@@ -2568,6 +2577,8 @@ async fn replay_submit_with_fields(
                     if let Some(unanswered) = unanswered {
                         reason = format!("{unanswered:#}; readback: {reason}");
                     }
+                    // The save and the readback can each carry the prefix that the error adds.
+                    let reason = reason.replace(WRITE_OUTCOME_UNKNOWN, "");
                     return Err(WriteOutcomeUnknown(reason).into());
                 }
             }
@@ -2583,13 +2594,14 @@ async fn replay_submit_with_fields(
         resolved_project: resolved_project_name,
         resolved_project_id,
         executed: execute,
+        day,
     })
 }
 
 /// Build the `DirtyFields` JSON that Hilan requires to confirm field changes.
 /// Without this, the server silently discards the POST.
 fn build_dirty_fields_json(
-    submit: &AttendanceSubmit,
+    submit: &AttendanceChange,
     short_employee_id: u32,
     object_id: &str,
     row_name: &str,
@@ -2636,6 +2648,12 @@ fn compose_submit_preview_steps(
     steps.push((final_label, &final_preview));
     let rendered = render_step_list(&steps);
     final_preview.payload_display = rendered;
+    final_preview.day.replaces = replaced_by_steps(
+        earlier_steps
+            .iter()
+            .map(|(_, step)| step)
+            .chain([&final_preview]),
+    );
     final_preview
 }
 
@@ -2787,6 +2805,10 @@ fn pair_calendar_reports(
                 .or_else(|| row.symbol.as_ref().and_then(|symbol| symbol.second.clone())),
             is_absence: dom_row.is_absence,
             report_date_iso_utc,
+            is_range: row.is_range,
+            entry_time: non_empty(dom_row.entry_time.as_ref()),
+            exit_time: non_empty(dom_row.exit_time.as_ref()),
+            project_id: dom_row.project_id,
         });
     }
 
@@ -3191,7 +3213,7 @@ fn blank_calendar_day(date: Date) -> CalendarDay {
         exit_time: None,
         attendance_type: None,
         total_hours: None,
-        source: hr_core::AttendanceSource::Unreported,
+        source: AttendanceSource::Unreported,
     }
 }
 
@@ -3203,36 +3225,6 @@ fn dump_debug_html(label: &str, content: &str) {
     let dump_path = format!("/tmp/shaon-{label}.html");
     let _ = std::fs::write(&dump_path, content);
     tracing::debug!("{label}: {} bytes → {dump_path}", content.len());
-}
-
-/// Resolve the attendance type code for auto-fill.
-///
-/// Per Codex review: does NOT infer from most-common type.
-/// If `requested` is None, returns Ok(None) — caller must validate.
-pub fn resolve_auto_fill_type(
-    subdomain: &str,
-    requested: Option<&str>,
-) -> anyhow::Result<(Option<String>, String)> {
-    let Some(name) = requested else {
-        return Ok((None, String::new()));
-    };
-
-    let ont_path = crate::ontology::ontology_path(subdomain);
-
-    if ont_path.exists() {
-        let ontology = crate::ontology::OrgOntology::load(&ont_path)?;
-        let at = ontology.validate_type(name)?;
-        let display = at.name_en.as_deref().unwrap_or(&at.name_he).to_string();
-        return Ok((Some(at.code.clone()), display));
-    }
-
-    if name.chars().all(|ch| ch.is_ascii_digit()) {
-        return Ok((Some(name.to_string()), name.to_string()));
-    }
-
-    anyhow::bail!(
-        "Attendance type '{name}' needs cached ontology. Run `shaon cache refresh attendance-types` first or pass a numeric code."
-    );
 }
 
 #[cfg(fuzzing)]
@@ -3338,7 +3330,7 @@ mod tests {
         assert_eq!(day.entry_time, None);
         assert_eq!(day.total_hours.as_deref(), Some("6:55"));
         assert_eq!(day.attendance_type.as_deref(), Some("work day"));
-        assert_eq!(day.source, hr_core::AttendanceSource::UserReported);
+        assert_eq!(day.source, AttendanceSource::UserReported);
         assert!(day.is_reported());
         assert!(!day.has_error);
     }
@@ -3355,7 +3347,7 @@ mod tests {
                 exit_time: None,
                 attendance_type: Some(LABEL_WORK_DAY.to_string()),
                 total_hours: Some(entry.to_string()),
-                source: hr_core::AttendanceSource::UserReported,
+                source: AttendanceSource::UserReported,
             }
         }
         fn selected_day(day: i8, entry: &str, exit: &str) -> String {
@@ -3504,7 +3496,7 @@ mod tests {
         assert_eq!(day.exit_time.as_deref(), Some("18:00"));
         assert_eq!(day.total_hours.as_deref(), Some("9:00"));
         assert_eq!(day.attendance_type.as_deref(), Some("work from home"));
-        assert_eq!(day.source, hr_core::AttendanceSource::UserReported);
+        assert_eq!(day.source, AttendanceSource::UserReported);
     }
 
     #[tokio::test]
@@ -3520,7 +3512,6 @@ mod tests {
             employee_id: "460627".to_string(),
             days: parse_calendar_html(html, month).expect("parse real visual calendar"),
         };
-        let calendar = hr_core::MonthCalendar::from(calendar);
         let result = hr_core::use_cases::auto_fill(
             &mut NoWriteProvider,
             &calendar,
@@ -3553,11 +3544,11 @@ mod tests {
             <div class="cDM">&nbsp;</div></td></tr></table></td></tr></table>
         "#;
         let month = Date::new(2025, 11, 1).unwrap();
-        let calendar = hr_core::MonthCalendar::from(MonthCalendar {
+        let calendar = MonthCalendar {
             month,
             employee_id: "460627".to_string(),
             days: parse_calendar_html(html, month).expect("parse leave cell"),
-        });
+        };
         let result = hr_core::use_cases::auto_fill(
             &mut NoWriteProvider,
             &calendar,
@@ -3650,7 +3641,7 @@ mod tests {
             .expect("day 2025-11-06");
 
         assert_eq!(day.attendance_type.as_deref(), Some("vacation"));
-        assert_eq!(day.source, hr_core::AttendanceSource::SystemAutoFill);
+        assert_eq!(day.source, AttendanceSource::SystemAutoFill);
         assert!(day.is_auto_filled());
         assert!(!day.is_reported());
         assert!(!day.has_error);
@@ -3683,7 +3674,7 @@ mod tests {
             .expect("day 2025-04-04");
 
         assert_eq!(day.attendance_type.as_deref(), Some("vacation"));
-        assert_eq!(day.source, hr_core::AttendanceSource::UserReported);
+        assert_eq!(day.source, AttendanceSource::UserReported);
         assert!(day.is_reported());
         assert!(!day.is_auto_filled());
     }
@@ -3714,7 +3705,7 @@ mod tests {
             .expect("day 2025-09-25");
 
         assert_eq!(day.attendance_type.as_deref(), Some("חג"));
-        assert_eq!(day.source, hr_core::AttendanceSource::Holiday);
+        assert_eq!(day.source, AttendanceSource::Holiday);
         assert!(day.is_reported());
         assert!(!day.is_auto_filled());
     }
@@ -3768,7 +3759,7 @@ mod tests {
 
     #[test]
     fn dirty_fields_json_matches_browser_shape_for_completion_submit() {
-        let submit = AttendanceSubmit {
+        let submit = AttendanceChange {
             date: Date::new(2026, 4, 9).unwrap(),
             attendance_type_code: Some("120".to_string()),
             entry_time: None,
@@ -3779,7 +3770,7 @@ mod tests {
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
 
         let json = build_dirty_fields_json(&submit, 27, EMPTY_OBJECT_ID, "row_0_0", true);
@@ -3796,7 +3787,7 @@ mod tests {
 
     #[test]
     fn dirty_fields_json_uses_passed_object_id() {
-        let submit = AttendanceSubmit {
+        let submit = AttendanceChange {
             date: Date::new(2026, 4, 9).unwrap(),
             attendance_type_code: Some("120".to_string()),
             entry_time: Some("09:00".to_string()),
@@ -3807,7 +3798,7 @@ mod tests {
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
 
         let json = build_dirty_fields_json(&submit, 27, "report-1", "row_0_0", false);
@@ -3836,6 +3827,10 @@ mod tests {
             symbol_name: Some("type".to_string()),
             is_absence: false,
             report_date_iso_utc: "2026-04-09T21:00:00.000Z".to_string(),
+            is_range: false,
+            entry_time: None,
+            exit_time: None,
+            project_id: None,
         };
         let multi_same_type = CalendarSubmitContext {
             url: "https://example/cal".to_string(),
@@ -3851,9 +3846,10 @@ mod tests {
                 "row_0_1".to_string(),
             ]),
             reports_verified: true,
+            type_names: BTreeMap::new(),
         };
 
-        let mut submit = AttendanceSubmit {
+        let mut submit = AttendanceChange {
             date,
             attendance_type_code: Some("120".to_string()),
             entry_time: Some("09:00".to_string()),
@@ -3864,7 +3860,7 @@ mod tests {
             clear_entry: false,
             clear_exit: false,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
 
         // Without --project: preserves the first populated row
@@ -3926,7 +3922,7 @@ mod tests {
             r#"<table>{row}</table>
             <script>var grid = {{"RowData":"[{{\"ID\":\"work-day\",\"IsRange\":false,\"EmployeeId\":27,\"ReportDate\":\"/Date(1775768400000)/\",\"IsReportDeleted\":false,\"Symbol\":{{\"First\":\"0\"}}}}]","RowDate":"2026-4-10"}};</script>"#
         );
-        let mut submit = AttendanceSubmit {
+        let mut submit = AttendanceChange {
             date,
             attendance_type_code: Some("120".to_owned()),
             entry_time: None,
@@ -3937,9 +3933,9 @@ mod tests {
             clear_entry: true,
             clear_exit: true,
             clear_comment: false,
-            default_work_day: false,
+            use_default_attendance_type: false,
         };
-        let verify = |html: &str, id: &str, submit: &AttendanceSubmit| {
+        let verify = |html: &str, id: &str, submit: &AttendanceChange| {
             verify_saved_calendar_row(html, "999999", 27, "row_0_0", id, submit, None)
         };
         assert!(
@@ -3947,7 +3943,7 @@ mod tests {
             "a saved work day cannot confirm type 120"
         );
         submit.attendance_type_code = None;
-        submit.default_work_day = true;
+        submit.use_default_attendance_type = true;
         verify(&html, "work-day", &submit).expect("explicit type 0 and two blank time controls");
         assert!(
             verify(&html, "other-record", &submit).is_err(),
@@ -4238,6 +4234,7 @@ mod tests {
             fields: BTreeMap::new(),
             picker_rows: std::collections::BTreeSet::new(),
             reports_verified: true,
+            type_names: BTreeMap::new(),
             reports: vec![
                 CalendarExistingReport {
                     object_id: "keep-match".to_string(),
@@ -4247,6 +4244,10 @@ mod tests {
                     symbol_name: Some("work from home".to_string()),
                     is_absence: true,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
                 CalendarExistingReport {
                     object_id: "delete-vacation".to_string(),
@@ -4256,6 +4257,10 @@ mod tests {
                     symbol_name: Some("vacation".to_string()),
                     is_absence: true,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
                 CalendarExistingReport {
                     object_id: "keep-non-absence".to_string(),
@@ -4265,6 +4270,10 @@ mod tests {
                     symbol_name: Some("work day".to_string()),
                     is_absence: false,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
                 CalendarExistingReport {
                     object_id: "delete-sick".to_string(),
@@ -4274,6 +4283,10 @@ mod tests {
                     symbol_name: Some("sick".to_string()),
                     is_absence: true,
                     report_date_iso_utc: "2026-04-08T21:00:00.000Z".to_string(),
+                    is_range: false,
+                    entry_time: None,
+                    exit_time: None,
+                    project_id: None,
                 },
             ],
         };

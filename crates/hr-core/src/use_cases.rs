@@ -1,6 +1,6 @@
 use jiff::{civil::Date, ToSpan};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     AbsenceProvider, AbsenceSymbol, AttendanceChange, AttendanceProvider, AttendanceType,
@@ -66,7 +66,16 @@ pub struct FillRangeOptions {
     pub hours: Option<(String, String)>,
     pub project: Option<String>,
     pub include_weekends: bool,
+    /// Also write holidays and the days that have a report or an error. Without it, they are skipped.
+    pub replace_reported: bool,
     pub mode: WriteMode,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillRangeResult {
+    pub previews: Vec<WritePreview>,
+    /// The days left as they are: holidays, and days that have a report or an error.
+    pub skipped: Vec<CalendarDay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,17 +131,17 @@ pub async fn build_overview<P: AttendanceProvider>(
 ) -> Result<OverviewData, ProviderError> {
     let identity = provider.identity().await?;
     let calendar = provider.month_calendar(month).await?;
-    let attendance_types = load_attendance_types(provider).await?;
     let mut warnings = Vec::new();
-    let fix_targets = match provider.fix_targets(month).await {
-        Ok(targets) => targets,
-        Err(err) if err.code == "two_factor_required" => return Err(err),
-        Err(mut err) => {
-            err.message = format!("could not look up the fix targets: {}", err.message);
-            warnings.push(err);
-            Vec::new()
-        }
-    };
+    let attendance_types = items_or_warning(
+        provider.attendance_types().await,
+        "attendance types",
+        &mut warnings,
+    )?;
+    let fix_targets = items_or_warning(
+        provider.fix_targets(month).await,
+        "fix targets",
+        &mut warnings,
+    )?;
     let fix_targets_by_date = group_fix_targets_by_date(fix_targets);
 
     let is_current_month = month.year() == today.year() && month.month() == today.month();
@@ -266,12 +275,46 @@ async fn preflight_and_pin_project<P: AttendanceProvider>(
     }
 }
 
+/// Split `dates` into the days to write and the days that `auto_fill` would skip too. An error
+/// counts, because the month view can hide the stored half of a day that misses its exit.
+async fn split_reported_days<P: AttendanceProvider>(
+    provider: &mut P,
+    dates: Vec<Date>,
+) -> Result<(Vec<Date>, Vec<CalendarDay>), ProviderError> {
+    let months: BTreeSet<Date> = dates.iter().map(|date| date.first_of_month()).collect();
+    let mut calendar = BTreeMap::new();
+    for month in months {
+        let days = provider.month_calendar(month).await?.days;
+        calendar.extend(days.into_iter().map(|day| (day.date, day)));
+    }
+
+    let mut unreported = Vec::new();
+    let mut reported = Vec::new();
+    for date in dates {
+        match calendar.remove(&date) {
+            Some(day) if day.has_error || day.is_reported() || is_day_partial(&day) => {
+                reported.push(day)
+            }
+            Some(_) => unreported.push(date),
+            None => {
+                return Err(ProviderError::new(
+                    "calendar_day_missing",
+                    format!(
+                        "The calendar does not list {date}, so it is not known whether the day has a report. Nothing was written. With --replace-reported (MCP replace_reported), the preview shows what each day replaces."
+                    ),
+                ))
+            }
+        }
+    }
+    Ok((unreported, reported))
+}
+
 pub async fn fill_range<P: AttendanceProvider>(
     provider: &mut P,
     from: Date,
     to: Date,
     options: FillRangeOptions,
-) -> Result<Vec<WritePreview>, ProviderError> {
+) -> Result<FillRangeResult, ProviderError> {
     if from > to {
         return Err(ProviderError::new(
             "invalid_fill_range",
@@ -291,6 +334,11 @@ pub async fn fill_range<P: AttendanceProvider>(
         .take_while(|date| *date <= to)
         .filter(|current| options.include_weekends || !crate::is_weekend(*current))
         .collect();
+    let (dates, skipped) = if options.replace_reported {
+        (dates, Vec::new())
+    } else {
+        split_reported_days(provider, dates).await?
+    };
 
     if matches!(options.mode, WriteMode::DryRun) && options.project.is_some() {
         let mut previews = Vec::new();
@@ -326,7 +374,7 @@ pub async fn fill_range<P: AttendanceProvider>(
             }
             previews.push(preview);
         }
-        return Ok(previews);
+        return Ok(FillRangeResult { previews, skipped });
     }
 
     let (effective_project, exact_id_only) = match (options.mode, options.project.as_deref()) {
@@ -397,7 +445,7 @@ pub async fn fill_range<P: AttendanceProvider>(
         }
     }
 
-    Ok(previews)
+    Ok(FillRangeResult { previews, skipped })
 }
 
 pub async fn fix_day<P: AttendanceProvider>(
@@ -554,13 +602,14 @@ pub async fn auto_fill<P: AttendanceProvider>(
                     } else {
                         Some(date.clone())
                     };
+                    let stop_error = err.to_string();
                     let unknown_day = is_unknown_save.then(|| AutoFillDayResult {
                         date: date.clone(),
                         attendance_type: options.type_display.clone(),
                         hours: hours_display.clone(),
                         project: options.project.clone(),
                         status: "failed".to_string(),
-                        error: Some(err.to_string()),
+                        error: Some(stop_error.clone()),
                     });
                     if !filled.is_empty() || is_unknown_save {
                         let completed_days: Vec<&AutoFillDayResult> = filled
@@ -586,12 +635,12 @@ pub async fn auto_fill<P: AttendanceProvider>(
                         if !failed_days.is_empty() {
                             let failed_summaries: Vec<String> = failed_days
                                 .iter()
-                                .map(|day| {
-                                    format!(
-                                        "{} ({})",
-                                        day.date,
-                                        day.error.as_deref().unwrap_or("unknown error")
-                                    )
+                                .map(|day| match day.error.as_deref() {
+                                    // The message already starts with this error.
+                                    Some(error) if error != stop_error => {
+                                        format!("{} ({error})", day.date)
+                                    }
+                                    _ => day.date.clone(),
                                 })
                                 .collect();
                             progress_parts.push(format!(
@@ -737,35 +786,34 @@ pub async fn resolve_attendance_type<P: AttendanceProvider>(
         return Ok(None);
     };
 
-    if requested.chars().all(|ch| ch.is_ascii_digit()) {
-        return Ok(Some(ResolvedAttendanceType {
-            code: requested.to_string(),
-            display: requested.to_string(),
-        }));
-    }
-
     let requested_lower = requested.to_lowercase();
     let types = provider.attendance_types().await?;
     types
-        .into_iter()
+        .iter()
         .find(|attendance_type| {
-            attendance_type.code.to_lowercase() == requested_lower
-                || attendance_type.name_he.to_lowercase() == requested_lower
-                || attendance_type
-                    .name_en
-                    .as_deref()
-                    .is_some_and(|name| name.to_lowercase() == requested_lower)
+            // `name_he` is empty when Hilan gives no Hebrew name; an empty request must not match it.
+            !requested.is_empty()
+                && (attendance_type.code.to_lowercase() == requested_lower
+                    || attendance_type.name_he.to_lowercase() == requested_lower
+                    || attendance_type
+                        .name_en
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase() == requested_lower))
         })
         .map(|attendance_type| ResolvedAttendanceType {
             display: attendance_type
                 .name_en
-                .unwrap_or(attendance_type.name_he.clone()),
-            code: attendance_type.code,
+                .clone()
+                .unwrap_or_else(|| attendance_type.name_he.clone()),
+            code: attendance_type.code.clone(),
         })
         .ok_or_else(|| {
             ProviderError::new(
                 "unknown_attendance_type",
-                format!("Unknown attendance type '{requested}'"),
+                format!(
+                    "Unknown attendance type '{requested}'. {}",
+                    format_attendance_types(&types)
+                ),
             )
         })
         .map(Some)
@@ -774,9 +822,12 @@ pub async fn resolve_attendance_type<P: AttendanceProvider>(
 pub async fn describe_attendance_types<P: AttendanceProvider>(
     provider: &mut P,
 ) -> Result<String, ProviderError> {
-    let types = provider.attendance_types().await?;
+    Ok(format_attendance_types(&provider.attendance_types().await?))
+}
+
+fn format_attendance_types(types: &[AttendanceType]) -> String {
     if types.is_empty() {
-        return Ok("No attendance types available.".to_string());
+        return "No attendance types available.".to_string();
     }
 
     let mut out = String::from("Available attendance types:\n");
@@ -791,7 +842,7 @@ pub async fn describe_attendance_types<P: AttendanceProvider>(
             attendance_type.code, attendance_type.name_he, en
         ));
     }
-    Ok(out)
+    out
 }
 
 pub fn error_days(calendar: &MonthCalendar) -> Vec<&CalendarDay> {
@@ -1113,17 +1164,20 @@ fn pad_or_truncate(value: &str, width: usize) -> String {
     format!("{truncated:<width$}")
 }
 
-async fn load_attendance_types<P: AttendanceProvider>(
-    provider: &mut P,
-) -> Result<Vec<AttendanceType>, ProviderError> {
-    match provider.attendance_types().await {
-        Ok(types) => Ok(types),
-        Err(err) if err.code == "two_factor_required" => Err(err),
-        Err(err) => {
-            tracing::debug!("attendance types lookup failed: {err}");
-            Ok(Vec::new())
+/// Continue without the items when their lookup fails, and warn about it. Two-factor stops.
+fn items_or_warning<T>(
+    lookup: Result<Vec<T>, ProviderError>,
+    what: &str,
+    warnings: &mut Vec<ProviderError>,
+) -> Result<Vec<T>, ProviderError> {
+    lookup.or_else(|mut err| {
+        if err.code == "two_factor_required" {
+            return Err(err);
         }
-    }
+        err.message = format!("could not look up the {what}: {}", err.message);
+        warnings.push(err);
+        Ok(Vec::new())
+    })
 }
 
 fn group_fix_targets_by_date(fix_targets: Vec<FixTarget>) -> BTreeMap<Date, Vec<FixTarget>> {

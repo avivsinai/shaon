@@ -2,6 +2,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
 use hkdf::Hkdf;
+use hr_core::{SalaryEntry, SalarySummary};
 use jiff::{
     civil::Date,
     fmt::strtime::{BrokenDownTime, Config as StrtimeConfig, PosixCustom},
@@ -79,19 +80,6 @@ pub struct Form106Download {
     pub year: i32,
     pub path: PathBuf,
     pub size_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SalaryEntry {
-    pub month: Date,
-    pub amount: u64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SalarySummary {
-    pub label: String,
-    pub entries: Vec<SalaryEntry>,
-    pub percent_diff: Option<f64>,
 }
 
 struct TextResponse {
@@ -234,13 +222,15 @@ struct ResendSmsResponse {
     code: Option<i32>,
 }
 
+pub(crate) const WRITE_OUTCOME_UNKNOWN: &str = "write outcome unknown: ";
+
 /// Hilan may have applied a state-changing request, but nothing it sent back proves it.
 #[derive(Debug)]
 pub(crate) struct WriteOutcomeUnknown(pub(crate) String);
 
 impl fmt::Display for WriteOutcomeUnknown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "write outcome unknown: {}", self.0)
+        write!(f, "{WRITE_OUTCOME_UNKNOWN}{}", self.0)
     }
 }
 
@@ -1028,7 +1018,7 @@ impl HilanClient {
     }
 
     async fn salary_from_html(&mut self, months: u32) -> Result<SalarySummary> {
-        let latest_month = previous_month_start(ZonedDateTime::now().date())?;
+        let latest_month = shift_month(ZonedDateTime::now().date(), -1)?;
         let offset = i32::try_from(months - 1).context("salary month range is too large")?;
         let oldest_month = shift_month(latest_month, -offset)?;
         let month_range = oldest_month
@@ -2070,11 +2060,6 @@ fn decrypt_cookie_blob(key: &[u8; COOKIE_KEY_LEN], encrypted: &[u8]) -> Result<V
     cipher
         .decrypt(&nonce, ciphertext)
         .map_err(|e| anyhow!("decrypt cookie blob: {e}"))
-}
-
-/// Returns the first day of the month preceding `today`.
-pub fn previous_month_start(today: Date) -> Result<Date, jiff::Error> {
-    shift_month(today, -1)
 }
 
 pub(crate) fn shift_month(date: Date, months: i32) -> Result<Date, jiff::Error> {
@@ -3602,6 +3587,7 @@ mod tests {
             .await
             .expect_err("no proof of the save");
         assert_eq!(err.code, "attendance_submit_outcome_unknown", "{err}");
+        assert_eq!(err.message.matches("outcome unknown").count(), 1, "{err}");
     }
 
     #[tokio::test]
@@ -3612,6 +3598,29 @@ mod tests {
             outcome.as_ref().is_ok_and(|preview| preview.executed),
             "the readback proves the save: {outcome:?}"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_failed_fix_target_lookup_names_the_http_status() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("fix-targets-http-status");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let (base_url, handle, _) = spawn_test_server(vec![
+            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ]);
+
+        let err = HilanProvider::from_client(build_test_client(base_url, true))
+            .fix_targets(Date::new(2026, 4, 1).unwrap())
+            .await
+            .expect_err("the lookup fails");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+
+        assert_eq!(err.code, "fix_targets_failed");
+        assert!(err.message.contains("HTTP 504"), "{err}");
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -4015,6 +4024,23 @@ mod tests {
             Some(3)
         );
 
+        let day = &preview.day;
+        assert_eq!(day.attendance_type.as_deref(), Some("work from home"));
+        let replaced: Vec<_> = day
+            .replaces
+            .iter()
+            .flatten()
+            .map(|report| (report.action, report.attendance_type.as_deref()))
+            .collect();
+        assert_eq!(
+            replaced,
+            [
+                (hr_core::ReplaceAction::Delete, Some("vacation")),
+                (hr_core::ReplaceAction::Update, Some("work day")),
+            ]
+        );
+        assert!(day.note.as_deref().unwrap_or("").contains("error form"));
+
         let requests = recorded.lock().unwrap();
         assert_eq!(requests.len(), 9);
 
@@ -4082,6 +4108,120 @@ mod tests {
         drop(requests);
         handle.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn wizard_dry_run_shows_the_requested_type_and_what_is_unknown() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("wizard-dry-run-facts");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let (base_url, handle, _) = spawn_test_server(vec![
+            http_response(
+                &error_wizard_form_html(employee_id).replace("work from home", "remote work"),
+                "text/html; charset=utf-8",
+            ),
+            http_response(&bootstrap_response(employee_id, 27), "application/json"),
+        ]);
+
+        let preview = HilanProvider::from_client(build_test_client(base_url, true))
+            .fix_day(
+                &missing_report_target(date),
+                &change_to_work_from_home(date),
+                WriteMode::DryRun,
+            )
+            .await
+            .expect("dry run");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+
+        let day = &serde_json::to_value(&preview).unwrap()["day"];
+        assert_eq!(
+            (&day["attendance_type_code"], &day["replaces"]),
+            (&serde_json::json!("120"), &serde_json::Value::Null),
+            "the wizard clears the error with type 0, but the write ends as work from home"
+        );
+        assert_eq!(
+            day["attendance_type"], "remote work",
+            "the type name comes from Hilan's own list"
+        );
+        assert!(
+            day["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("only during --execute"),
+            "{day}"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn dry_run_over_a_leave_day_names_the_leave_it_deletes() {
+        let _env_guard = crate::config::test_env_lock().lock().unwrap();
+        let home = test_home_dir("dry-run-leave-day");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let date = Date::new(2026, 4, 10).unwrap();
+        let employee_id = "460627";
+        let entry_id = "ctl00_mp_RG_Days_460627_2026_04_cellOf_ManualEntry_EmployeeReports_row_0_0_ManualEntry_EmployeeReports_row_0_0";
+        let (base_url, handle, recorded) = spawn_test_server(vec![
+            http_response(&calendar_form_html(employee_id), "text/html; charset=utf-8"),
+            async_delta_response(&[(
+                "updatePanel",
+                "calendarGrid",
+                &calendar_selection_html(employee_id, date, true, 27).replace(
+                    &format!(r#"id="{entry_id}""#),
+                    &format!(r#"id="{entry_id}" value="08:12""#),
+                ),
+            )]),
+            http_response(&bootstrap_response(employee_id, 27), "application/json"),
+        ]);
+
+        let preview = HilanProvider::from_client(build_test_client(base_url, true))
+            .submit_day(&change_to_work_from_home(date), WriteMode::DryRun)
+            .await
+            .expect("dry run");
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&preview).unwrap()["day"],
+            serde_json::json!({
+                "date": "2026-04-10",
+                "attendance_type_code": "120",
+                "attendance_type": "work from home",
+                "entry_time": "09:00",
+                "exit_time": "18:00",
+                "project": null,
+                "replaces": [
+                    {
+                        "action": "delete",
+                        "attendance_type_code": "481",
+                        "attendance_type": "vacation",
+                        "multi_day": false,
+                        "entry_time": null,
+                        "exit_time": null,
+                        "project": null,
+                    },
+                    {
+                        "action": "update",
+                        "attendance_type_code": "0",
+                        "attendance_type": "work day",
+                        "multi_day": false,
+                        "entry_time": "08:12",
+                        "exit_time": null,
+                        "project": null,
+                    },
+                ],
+            }),
+            "the preview must name the leave that the write deletes"
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 3, "no extra page load");
     }
 
     #[test]

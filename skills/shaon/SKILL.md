@@ -1,6 +1,6 @@
 ---
 name: shaon
-version: 0.14.11
+version: 0.15.0
 description: Manage personal Hilan attendance, corrections, payslips, and salary data through shaon.
 ---
 
@@ -29,7 +29,9 @@ attest the facts; neither inferred calendar events nor an agent's judgment is
 enough.
 
 - Reporting commands preview by default. Show the employee, date or range,
-  times, report type, and resulting action.
+  times, report type, and project from `days`, and every report in `replaces`:
+  `delete` removes it (for example leave), `update` overwrites it. When
+  `replaces` is null or a `note` is present, tell the user what is not known.
 - Run with `--execute` (or MCP `execute: true`) only after the user explicitly
   authorizes that concrete submission.
 - Never autonomously rerun a write with `--execute`.
@@ -51,8 +53,11 @@ shaon attendance report day 2026-09-03 --type regular --hours 09:00-17:30 --exec
 
 `shaon attendance auto-fill` fills every missing day of the month and skips
 reported days. For only some missing days, use `shaon attendance report day`.
-`shaon attendance report range` replaces every work day in the range, including
-reported hours and leave. Use its `--help` before a range correction; resolve
+`shaon attendance report range` (MCP `shaon_fill`) also skips reported days,
+days with an error and holidays, and lists them in `skipped` with their current
+report: show them to the user. Only when the user asks to replace those reports,
+preview again with `--replace-reported` (MCP `replace_reported: true`) and show
+`replaces` for each day, including reported hours and leave. Before a range correction, resolve
 weekends, holidays, leave, and partial days instead of assuming identical work
 hours for every date.
 
