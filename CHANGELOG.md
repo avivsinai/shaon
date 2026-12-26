@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+- A failed payslip or Form 106 download no longer names the user ID in the error. The request URL holds `UserId` (org ID + username); a transport error such as a dropped connection printed it. The error keeps the document label, for example `GET Payslip 2026-05`.
 
 ## [0.15.0] - 2026-12-25
 ### Changed
