@@ -7,12 +7,21 @@ on:
         description: "Existing tag to publish skills for (e.g., v0.8.2)"
         required: true
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Existing tag to publish skills for"
+        required: true
+        type: string
+    secrets:
+      SKILD_AUTH_JSON:
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: "publish-skills-${{ github.event.inputs.tag }}"
+  group: "publish-skills-${{ inputs.tag }}"
   cancel-in-progress: false
 
 jobs:
@@ -27,7 +36,7 @@ jobs:
       - name: Checkout release tag
         shell: bash
         env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
 
@@ -88,7 +97,7 @@ jobs:
         id: version
         shell: bash
         run: |
-          TAG="${{ github.event.inputs.tag }}"
+          TAG="${{ inputs.tag }}"
           VERSION="${TAG#v}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
